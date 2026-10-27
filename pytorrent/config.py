@@ -75,9 +75,10 @@ USE_OFFLINE_LIBS = _env_bool("PYTORRENT_USE_OFFLINE_LIBS", False)
 STATIC_CACHE_MAX_AGE = _env_int("STATIC_CACHE_MAX_AGE", 0, 0)
 STATIC_CACHE_IMMUTABLE = _env_bool("STATIC_CACHE_IMMUTABLE", False)
 AUTH_ENABLE = _env_bool("PYTORRENT_AUTH_ENABLE", False)
-AUTH_PROVIDER = _env_choice("PYTORRENT_AUTH_PROVIDER", "local", {"local", "proxy", "tinyauth"})
+AUTH_PROVIDER = _env_choice("PYTORRENT_AUTH_PROVIDER", "local", {"local", "proxy", "tinyauth", "authelia", "authentik"})
 AUTH_PROXY_USER_HEADER = _env_str("PYTORRENT_AUTH_PROXY_USER_HEADER", "Remote-User") or "Remote-User"
 AUTH_PROXY_AUTO_CREATE = _env_bool("PYTORRENT_AUTH_PROXY_AUTO_CREATE", False)
+AUTH_PROXY_LINK_EXISTING_USERS = _env_bool("PYTORRENT_AUTH_PROXY_LINK_EXISTING_USERS", False)
 AUTH_PROXY_AUTO_CREATE_ROLE = _env_choice("PYTORRENT_AUTH_PROXY_AUTO_CREATE_ROLE", "user", {"user", "admin"})
 AUTH_PROXY_AUTO_CREATE_PERMISSION = _env_choice("PYTORRENT_AUTH_PROXY_AUTO_CREATE_PERMISSION", "ro", {"none", "ro", "full"}, aliases={"rw": "full"})
 

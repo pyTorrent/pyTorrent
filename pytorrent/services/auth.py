@@ -11,6 +11,7 @@ from ..config import (
     AUTH_ENABLE,
     AUTH_PROVIDER,
     AUTH_PROXY_AUTO_CREATE,
+    AUTH_PROXY_LINK_EXISTING_USERS,
     AUTH_PROXY_AUTO_CREATE_PERMISSION,
     AUTH_PROXY_AUTO_CREATE_ROLE,
     AUTH_PROXY_USER_HEADER,
@@ -23,6 +24,8 @@ from ..config import (
 )
 from ..db import connect, default_user_id, utcnow
 from .deletion import purge_user
+from .auth_providers import PROVIDERS, extract_identity
+from .auth_providers.accounts import resolve_account
 
 PUBLIC_ENDPOINTS = {"main.login", "main.logout", "api.auth_login", "api.auth_me", "static"}
 RTORRENT_WRITE_PREFIXES = (
@@ -101,11 +104,11 @@ def enabled() -> bool:
 
 
 def provider() -> str:
-    return AUTH_PROVIDER if AUTH_PROVIDER in {"local", "proxy", "tinyauth"} else "local"
+    return AUTH_PROVIDER if AUTH_PROVIDER == "local" or AUTH_PROVIDER in PROVIDERS else "local"
 
 
 def uses_external_provider() -> bool:
-    return enabled() and provider() in {"proxy", "tinyauth"}
+    return enabled() and provider() in PROVIDERS
 
 
 def external_auth_summary() -> dict[str, Any]:
@@ -115,6 +118,7 @@ def external_auth_summary() -> dict[str, Any]:
         "provider": provider(),
         "external": uses_external_provider(),
         "auto_create": bool(AUTH_PROXY_AUTO_CREATE) if uses_external_provider() else False,
+        "link_existing_users": bool(AUTH_PROXY_LINK_EXISTING_USERS) if uses_external_provider() else False,
         "auto_create_role": AUTH_PROXY_AUTO_CREATE_ROLE,
         "auto_create_permission": AUTH_PROXY_AUTO_CREATE_PERMISSION,
         "bypass_enabled": bool(AUTH_BYPASS_ADDRESSES),
@@ -195,6 +199,8 @@ def current_user_id() -> int:
     external_user_id = getattr(g, "external_user_id", None)
     if external_user_id:
         return int(external_user_id)
+    if uses_external_provider():
+        return 0
     try:
         return int(session.get("user_id") or 0)
     except Exception:
@@ -384,59 +390,8 @@ def login_user(username: str, password: str) -> dict[str, Any] | None:
 
 
 
-def _clean_header_value(name: str) -> str:
-    if not name:
-        return ""
-    value = request.headers.get(name) or request.headers.get(name.lower()) or request.headers.get(name.upper()) or ""
-    return str(value).strip()
-
-
-def _safe_username(value: str, fallback: str = "external-user") -> str:
-    raw = str(value or "").strip()
-    if "@" in raw:
-        raw = raw.split("@", 1)[0]
-    clean = "".join(ch for ch in raw if ch.isalnum() or ch in {".", "_", "-"}).strip("._-")
-    return (clean or fallback)[:80]
-
-
-def _external_identity_from_headers() -> dict[str, str] | None:
-    # Note: Tinyauth and generic proxy auth use a single trusted username header.
-    username = _clean_header_value(AUTH_PROXY_USER_HEADER)
-    if not username:
-        return None
-    safe_username = _safe_username(username)
-    return {
-        "provider": provider(),
-        "username": safe_username,
-        "subject": safe_username,
-    }
-
-
-def _grant_default_external_permissions(conn, user_id: int, now: str) -> None:
-    # Note: Admins can see and write all profiles through role-based access.
-    if AUTH_PROXY_AUTO_CREATE_PERMISSION == "none" or AUTH_PROXY_AUTO_CREATE_ROLE == "admin":
-        return
-    conn.execute(
-        "INSERT OR IGNORE INTO user_profile_permissions(user_id,profile_id,access_level,created_at,updated_at) VALUES(?,?,?,?,?)",
-        (user_id, 0, AUTH_PROXY_AUTO_CREATE_PERMISSION, now, now),
-    )
-
-
-def _sync_external_auto_created_user(conn, user: dict[str, Any], now: str) -> None:
-    # Note: Passwordless external users follow the external auto-create defaults on login.
-    if not AUTH_PROXY_AUTO_CREATE or user.get("password_hash"):
-        return
-    if user.get("external_auth_provider") and user.get("external_auth_provider") != provider():
-        return
-    user_id = int(user["id"])
-    conn.execute("UPDATE users SET role=?, updated_at=? WHERE id=?", (AUTH_PROXY_AUTO_CREATE_ROLE, now, user_id))
-    if AUTH_PROXY_AUTO_CREATE_ROLE == "admin" or AUTH_PROXY_AUTO_CREATE_PERMISSION == "none":
-        conn.execute("DELETE FROM user_profile_permissions WHERE user_id=?", (user_id,))
-        return
-    conn.execute(
-        "INSERT OR REPLACE INTO user_profile_permissions(user_id,profile_id,access_level,created_at,updated_at) VALUES(?,?,?,?,?)",
-        (user_id, 0, AUTH_PROXY_AUTO_CREATE_PERMISSION, now, now),
-    )
+def _external_identity_from_headers():
+    return extract_identity(provider(), request.headers, AUTH_PROXY_USER_HEADER)
 
 
 def authenticate_external_user() -> dict[str, Any] | None:
@@ -445,52 +400,16 @@ def authenticate_external_user() -> dict[str, Any] | None:
     identity = _external_identity_from_headers()
     if not identity:
         return None
-    now = utcnow()
     with connect() as conn:
-        user = None
-        if identity["subject"]:
-            user = conn.execute(
-                "SELECT * FROM users WHERE external_auth_provider=? AND external_subject=?",
-                (identity["provider"], identity["subject"]),
-            ).fetchone()
-        if not user:
-            user = conn.execute("SELECT * FROM users WHERE username=?", (identity["username"],)).fetchone()
-        if not user:
-            if not AUTH_PROXY_AUTO_CREATE:
-                return None
-            cur = conn.execute(
-                """INSERT INTO users(username,password_hash,email,display_name,external_auth_provider,external_subject,role,is_active,created_at,updated_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    identity["username"],
-                    None,
-                    None,
-                    None,
-                    identity["provider"],
-                    identity["subject"] or identity["username"],
-                    AUTH_PROXY_AUTO_CREATE_ROLE,
-                    1,
-                    now,
-                    now,
-                ),
-            )
-            user_id = int(cur.lastrowid)
-            _grant_default_external_permissions(conn, user_id, now)
-            user = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
-        else:
-            user_id = int(user["id"])
-            conn.execute(
-                """UPDATE users
-                   SET external_auth_provider=?,
-                       external_subject=COALESCE(NULLIF(?, ''), external_subject),
-                       updated_at=?
-                   WHERE id=?""",
-                (identity["provider"], identity["subject"], now, user_id),
-            )
-            user = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
-            if user:
-                _sync_external_auto_created_user(conn, user, now)
-                user = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+        user = resolve_account(
+            conn,
+            identity,
+            utcnow(),
+            auto_create=AUTH_PROXY_AUTO_CREATE,
+            link_existing=AUTH_PROXY_LINK_EXISTING_USERS,
+            role=AUTH_PROXY_AUTO_CREATE_ROLE,
+            permission=AUTH_PROXY_AUTO_CREATE_PERMISSION,
+        )
     if not user or not int(user.get("is_active") or 0):
         return None
     g.external_user_id = int(user["id"])
@@ -546,7 +465,13 @@ def list_users() -> list[dict[str, Any]]:
         token_counts = conn.execute(
             "SELECT user_id, COUNT(*) AS token_count FROM api_tokens WHERE revoked_at IS NULL GROUP BY user_id"
         ).fetchall()
+        identities = conn.execute(
+            "SELECT user_id, provider FROM user_external_identities ORDER BY provider"
+        ).fetchall()
     by_token_user = {int(row["user_id"]): int(row.get("token_count") or 0) for row in token_counts}
+    by_external_user: dict[int, list[str]] = {}
+    for identity in identities:
+        by_external_user.setdefault(int(identity["user_id"]), []).append(identity["provider"])
     by_user: dict[int, list[dict[str, Any]]] = {}
     for perm in perms:
         by_user.setdefault(int(perm["user_id"]), []).append({
@@ -556,6 +481,7 @@ def list_users() -> list[dict[str, Any]]:
     for user in users:
         user["permissions"] = by_user.get(int(user["id"]), [])
         user["api_tokens"] = by_token_user.get(int(user["id"]), 0)
+        user["external_providers"] = by_external_user.get(int(user["id"]), [])
     return users
 
 
@@ -592,7 +518,7 @@ def save_user(data: dict[str, Any], user_id: int | None = None) -> dict[str, Any
             )
         else:
             initial_password_hash = password_hash(str(data.get("password") or username)) if password_editable else None
-            # Note: TinyAuth/proxy users are passwordless in pyTorrent; credentials stay with the auth provider.
+            # Note: Externally authenticated users are passwordless in pyTorrent; credentials stay with the auth provider.
             cur = conn.execute(
                 "INSERT INTO users(username,password_hash,email,display_name,role,is_active,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
                 (username, initial_password_hash, str(data.get("email") or "").strip() or None, str(data.get("display_name") or "").strip() or None, role, is_active, now, now),

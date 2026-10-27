@@ -265,12 +265,14 @@ PYTORRENT_API_ALLOWED_ORIGINS=https://pytorrent.example.com
 
 ## Authentication
 
-pyTorrent supports three authentication providers:
+pyTorrent supports five authentication modes:
 
 | Provider | Description |
 | --- | --- |
 | `local` | Built-in pyTorrent login screen with username and password. |
 | `tinyauth` | External authentication through Tinyauth and a trusted reverse proxy header. |
+| `authelia` | Authelia Forward Auth using trusted `Remote-User` headers. |
+| `authentik` | Authentik Forward Auth using trusted `X-authentik-username` and `X-authentik-uid` headers. |
 | `proxy` | Generic external authentication through a trusted reverse proxy header. |
 
 Enable authentication:
@@ -309,6 +311,39 @@ curl -H "X-API-Key: pt_xxx" http://127.0.0.1:8090/api/system/status
 ```
 
 Token permissions follow the owning user's role and profile permissions. Revoked tokens stop working immediately.
+
+### External authentication providers with RustProxy
+
+pyTorrent reads a verified identity from the reverse proxy. It does not implement OIDC itself: configure the protected Vhost in RustProxy with the same authentication provider selected in `PYTORRENT_AUTH_PROVIDER`. The supported providers are `tinyauth`, `authelia`, `authentik`, and generic `proxy`. The setting selects one provider for the running pyTorrent instance. Each provider has a separate identity adapter and all share the same pyTorrent user/permission management.
+
+For Authentik (recommended when using a central identity service across different domains):
+
+```env
+PYTORRENT_AUTH_ENABLE=true
+PYTORRENT_AUTH_PROVIDER=authentik
+PYTORRENT_AUTH_PROXY_AUTO_CREATE=true
+PYTORRENT_AUTH_PROXY_AUTO_CREATE_ROLE=user
+PYTORRENT_AUTH_PROXY_AUTO_CREATE_PERMISSION=ro
+PYTORRENT_AUTH_PROXY_LINK_EXISTING_USERS=false
+```
+
+The Authentik adapter requires `X-authentik-username` and `X-authentik-uid`. RustProxy 0.34.15 forwards both from the authenticated outpost by default. `X-authentik-email` and `X-authentik-name` are optional. The UID is the stable account identifier, so changing the upstream username does not cause a new account to be created.
+
+For Authelia:
+
+```env
+PYTORRENT_AUTH_ENABLE=true
+PYTORRENT_AUTH_PROVIDER=authelia
+PYTORRENT_AUTH_PROXY_AUTO_CREATE=false
+```
+
+Authelia uses `Remote-User` as the external identifier; `Remote-Email` and `Remote-Name` are optional. Existing Tinyauth installations keep their current settings. The generic `proxy` mode continues using `PYTORRENT_AUTH_PROXY_USER_HEADER` (default `Remote-User`).
+
+`PYTORRENT_AUTH_PROXY_AUTO_CREATE` controls whether a new identity gets a local account. New accounts inherit the configured default role and profile permissions. For automatically created accounts, the configured defaults are re-applied on subsequent logins, preserving the earlier pyTorrent behavior; disable auto-creation before customizing their roles and permissions in Tools -> Users. An existing account created manually in external-auth mode (without a local password or other provider binding) can be claimed by a matching verified username. Otherwise identities are matched by `(provider, subject)` rather than only by username. When two different identities share a username, pyTorrent assigns a distinct username to the new account instead of granting the earlier account's permissions.
+
+To explicitly associate an existing account with a second authentication provider, verify the usernames match in both identity services, then temporarily set `PYTORRENT_AUTH_PROXY_LINK_EXISTING_USERS=true` before the first login using the new provider. After the intended accounts have logged in, set it back to `false` and restart pyTorrent. The associations remain in `user_external_identities`, preserving existing profile permissions and API tokens. Do not enable username-based linking if users can choose their usernames or accounts are not equivalent across providers. The migration automatically imports existing Tinyauth identities without changing their user IDs.
+
+Only RustProxy (or a trusted reverse proxy which performs authentication and overwrites all external identity headers) may reach the pyTorrent backend. Block direct client access to the backend, including local network access to the service port. Never trust `X-authentik-*` or `Remote-*` headers sent by a browser. Authentication is checked for each protected request rather than relying on a stale pyTorrent browser session; separately configured API tokens and trusted-IP bypasses still work.
 
 ### External auth through Tinyauth or proxy
 

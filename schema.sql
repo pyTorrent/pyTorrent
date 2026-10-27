@@ -12,6 +12,18 @@ CREATE TABLE IF NOT EXISTS users (
   updated_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS user_external_identities (
+    provider TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (provider, subject),
+    UNIQUE (user_id, provider),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_user_external_identities_user ON user_external_identities(user_id);
+
 CREATE TABLE IF NOT EXISTS user_profile_permissions (
   user_id INTEGER NOT NULL,
   profile_id INTEGER NOT NULL DEFAULT 0,
