@@ -30,6 +30,8 @@ _REMOTE_CPU_SAMPLES: dict[str, tuple[int, int]] = {}
 _REMOTE_PUBLIC_IP_CACHE: dict[int, tuple[float, str]] = {}
 _REMOTE_PUBLIC_IP_TTL_SECONDS = 6 * 60 * 60.0
 PY_MANUAL_PAUSE_FIELD = "py_manual_pause"
+PY_MISSING_DATA_FIELD = "py_missing_data"
+# Older versions marked torrents with this label; the next refresh replaces it with PY_MISSING_DATA_FIELD.
 POST_CHECK_DOWNLOAD_LABEL = "To download after check"
 
 

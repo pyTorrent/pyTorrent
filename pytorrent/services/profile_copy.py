@@ -4,7 +4,7 @@ import json
 from typing import Any
 
 from ..db import connect, default_user_id, utcnow
-from . import auth, automation_rules, backup, download_planner, operation_logs, poller_control, preferences, smart_queue
+from . import auth, automation_rules, backup, download_planner, operation_logs, poller_control, preferences, smart_queue, user_paths
 from .rtorrent import config as rtorrent_config
 
 
@@ -391,13 +391,14 @@ def copy_ratio_groups(source_profile_id: int, target_profile_id: int, user_id: i
     """Merge ratio group definitions from another accessible profile by group name."""
     # Note: Target groups with the same profile-level name are updated in place; ratio history and torrent assignments are never copied.
     actor_id = _actor_id(user_id)
-    _validate_profiles(source_profile_id, target_profile_id, actor_id)
+    _, target = _validate_profiles(source_profile_id, target_profile_id, actor_id)
     now = utcnow()
     with connect() as conn:
         rows = conn.execute(
             "SELECT * FROM ratio_groups WHERE profile_id=? ORDER BY id",
             (int(source_profile_id),),
         ).fetchall()
+        user_paths.require_allowed(target, [row.get("move_path") for row in rows if row.get("enabled") and row.get("action") == "move"], actor_id)
         copied = 0
         for row in rows:
             existing = conn.execute(
@@ -433,7 +434,9 @@ def copy_rss(source_profile_id: int, target_profile_id: int, user_id: int | None
     """Merge RSS feed and rule configuration without copying match history or scheduler state."""
     # Note: Exact feed/rule duplicates are skipped so repeating the copy does not multiply background checks.
     actor_id = _actor_id(user_id)
-    _validate_profiles(source_profile_id, target_profile_id, actor_id)
+    _, target = _validate_profiles(source_profile_id, target_profile_id, actor_id)
+    if not auth.can_write_profile(int(source_profile_id), actor_id):
+        raise PermissionError("Write access to the source profile is required, because feed addresses can contain personal keys")
     feed_keys = ("name", "url", "enabled", "interval_minutes")
     rule_keys = (
         "name", "pattern", "exclude_pattern", "min_size_mb", "max_size_mb", "category", "quality",
@@ -445,6 +448,7 @@ def copy_rss(source_profile_id: int, target_profile_id: int, user_id: int | None
         source_rules = conn.execute("SELECT * FROM rss_rules WHERE profile_id=? ORDER BY id", (int(source_profile_id),)).fetchall()
         target_feeds = conn.execute("SELECT * FROM rss_feeds WHERE profile_id=?", (int(target_profile_id),)).fetchall()
         target_rules = conn.execute("SELECT * FROM rss_rules WHERE profile_id=?", (int(target_profile_id),)).fetchall()
+        user_paths.require_allowed(target, [row.get("save_path") for row in source_rules if row.get("enabled")], actor_id)
         existing_feeds = {_rss_row_signature(row, feed_keys) for row in target_feeds}
         existing_rules = {_rss_row_signature(row, rule_keys) for row in target_rules}
         copied_feeds = copied_rules = 0
@@ -478,6 +482,8 @@ def copy_rtorrent_config(source_profile_id: int, target_profile_id: int, user_id
     _, target = _validate_profiles(source_profile_id, target_profile_id, actor_id)
     overrides = rtorrent_config.saved_config_overrides(int(source_profile_id), actor_id)
     values = {key: item.get("value") for key, item in overrides.items() if item.get("value") is not None}
+    if not user_paths.unrestricted(actor_id):
+        values = {key: value for key, value in values.items() if key not in user_paths.ADMIN_CONFIG_KEYS}
     if not values:
         return {"scope": "rtorrent_config", "copied": 0, "result": {"ok": True, "updated": [], "stored": [], "errors": []}}
     source_flags = {str(key): 1 if bool(item.get("apply_on_start")) else 0 for key, item in overrides.items() if key in values}

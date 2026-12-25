@@ -175,9 +175,11 @@ def _normalize_active_filter(value) -> str:
     raw = str(value or "all").strip()
     if not raw or len(raw) > 180:
         return "all"
+    if raw == "post_check":
+        return "missing_data"
     allowed_static = {
         "all", "downloading", "queued", "seeding", "paused", "checking",
-        "error", "post_check", "stopped", "moving",
+        "error", "missing_data", "stopped", "moving",
     }
     if raw in allowed_static or raw.startswith("label:") or raw.startswith("tracker:"):
         return raw
@@ -728,7 +730,11 @@ def save_disk_monitor_preferences(profile_id: int | None, data: dict, user_id: i
             merged[key] = data.get(key)
     if "storage_roots_json" in data:
         # Note: Profile storage roots are canonicalized on the rTorrent host before they become browser authorization boundaries.
-        merged["storage_roots_json"] = _validate_storage_roots(profile_id, user_id, data.get("storage_roots_json"))
+        roots = _validate_storage_roots(profile_id, user_id, data.get("storage_roots_json"))
+        # Users without administrator rights may store data only below these locations, so they cannot choose them.
+        if not auth.user_is_admin(user_id) and set(roots) != set(_clean_storage_roots(current.get("storage_roots_json"))):
+            raise PermissionError("Only an administrator can change the download locations")
+        merged["storage_roots_json"] = roots
     clean = _normalize_disk_monitor(merged)
     now = utcnow()
     with connect() as conn:

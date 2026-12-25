@@ -4,7 +4,7 @@ from time import time
 from . import rtorrent, operation_logs
 
 # Note: Queued is a live filter state, so it must be patched together with the other volatile torrent fields.
-_LIVE_KEYS = {"state", "active", "paused", "queued", "complete", "completed_bytes", "progress", "ratio", "up_rate", "up_rate_h", "down_rate", "down_rate_h", "eta_seconds", "eta_h", "up_total", "up_total_h", "down_total", "down_total_h", "to_download", "to_download_h", "peers", "seeds", "message", "status", "post_check", "check_failed", "hashing", "open", "label", "pause_marker", "after_check", "last_activity"}
+_LIVE_KEYS = {"state", "active", "paused", "queued", "complete", "completed_bytes", "progress", "ratio", "up_rate", "up_rate_h", "down_rate", "down_rate_h", "eta_seconds", "eta_h", "up_total", "up_total_h", "down_total", "down_total_h", "to_download", "to_download_h", "peers", "seeds", "message", "status", "missing_data", "missing_marker", "check_failed", "hashing", "open", "label", "pause_marker", "after_check", "last_activity"}
 
 
 def _keep_last_activity(row: dict, previous: dict | None) -> None:
@@ -48,12 +48,13 @@ class TorrentCache:
         age = self.age_seconds(profile_id)
         return age is None or age >= max(0.0, float(max_age_seconds or 0))
 
-    def refresh_if_stale(self, profile: dict, max_age_seconds: float) -> dict:
+    def refresh_if_stale(self, profile: dict, max_age_seconds: float, wait: bool = False) -> dict:
+        """Read the list unless it is recent. ``wait`` is for callers that cannot work with the present one."""
         profile_id = int(profile["id"])
         if not self.is_stale(profile_id, max_age_seconds):
             return {"ok": True, "profile_id": profile_id, "skipped": True, "age_seconds": self.age_seconds(profile_id)}
         lock = self._refresh_lock(profile_id)
-        if not lock.acquire(blocking=False):
+        if not lock.acquire(blocking=wait):
             # Note: A concurrent full refresh already owns the expensive RPC; stale callers reuse the current snapshot instead of queueing another identical call.
             return {"ok": True, "profile_id": profile_id, "skipped": True, "refresh_inflight": True, "age_seconds": self.age_seconds(profile_id)}
         try:

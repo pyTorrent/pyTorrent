@@ -22,7 +22,7 @@ LOGGER = logging.getLogger(__name__)
 
 EVENTS = {
     "completed": "Torrent finished downloading",
-    "torrent_error": "Torrent stopped with a file or disk error",
+    "torrent_error": "Torrent stopped with a file or disk error, or missing data",
     "rtorrent_down": "rTorrent does not answer for more than 3 minutes",
     "rtorrent_up": "rTorrent answers again",
     "job_failed": "Job failed",
@@ -36,7 +36,11 @@ KINDS = {
     "ntfy": {"name": "ntfy", "url": True, "recipient": False, "secret": "optional"},
     "gotify": {"name": "Gotify", "url": True, "recipient": False, "secret": "required"},
     "telegram": {"name": "Telegram", "url": False, "recipient": True, "secret": "required"},
+    "pushover": {"name": "Pushover", "url": False, "recipient": True, "secret": "required"},
 }
+URGENT_EVENTS = {"rtorrent_down", "torrent_error", "disk_full"}
+# Pushover asks not to repeat a message that it refused.
+PUSHOVER_REFUSED = "Pushover refused the message"
 MAX_TARGETS = 10
 COLLECT_SECONDS = 5.0
 RETRY_SECONDS = (5, 30, 120)
@@ -105,7 +109,7 @@ def _validated(data: dict, old: dict | None) -> dict:
     values = {
         "kind": kind, "name": _text(data.get("name"), 80, "Name") or rules["name"],
         "url": (url or (old or {}).get("url") or "") if rules["url"] else "",
-        "recipient": _text(data.get("recipient"), 100, "Chat") if rules["recipient"] else "",
+        "recipient": _text(data.get("recipient"), 100, "Chat or user key") if rules["recipient"] else "",
         "secret": (secret or (old or {}).get("secret") or "") if rules["secret"] else "",
         "events": [item for item in EVENTS if item in (data.get("events") if isinstance(data.get("events"), list) else [])],
         "enabled": bool(data.get("enabled", True)),
@@ -129,6 +133,11 @@ def _validated(data: dict, old: dict | None) -> dict:
             raise ValueError("This is not a Telegram bot token")
         if not re.fullmatch(r"-?\d+|@[A-Za-z0-9_]{4,}", values["recipient"]):
             raise ValueError("The chat is a number or a channel name that starts with @")
+    if kind == "pushover":
+        if not re.fullmatch(r"[A-Za-z0-9]{30}", values["secret"]):
+            raise ValueError("A Pushover application token has 30 letters and digits")
+        if not re.fullmatch(r"[A-Za-z0-9]{30}", values["recipient"]):
+            raise ValueError("A Pushover user or group key has 30 letters and digits")
     return values
 
 
@@ -176,7 +185,7 @@ def _request(target: dict, message: dict) -> tuple[str, dict[str, str], bytes]:
         return target["url"], headers, json.dumps({"content": text[:1900], "allowed_mentions": {"parse": []}}).encode()
     if kind == "ntfy":
         headers = {"Content-Type": "text/plain; charset=utf-8", "User-Agent": "pyTorrent", "Title": "pyTorrent"}
-        if message["event"] in {"rtorrent_down", "torrent_error", "disk_full"}:
+        if message["event"] in URGENT_EVENTS:
             headers["Priority"] = "high"
         if target["secret"]:
             headers["Authorization"] = f"Bearer {target['secret']}"
@@ -188,6 +197,11 @@ def _request(target: dict, message: dict) -> tuple[str, dict[str, str], bytes]:
         return url, {**headers, "X-Gotify-Key": target["secret"]}, json.dumps({"title": message["title"], "message": message["text"] or message["title"], "priority": 5}).encode()
     if kind == "telegram":
         return f"https://api.telegram.org/bot{target['secret']}/sendMessage", headers, json.dumps({"chat_id": target["recipient"], "text": text[:4000], "disable_web_page_preview": True}).encode()
+    if kind == "pushover":
+        return "https://api.pushover.net/1/messages.json", headers, json.dumps({
+            "token": target["secret"], "user": target["recipient"], "title": message["title"][:250],
+            "message": (message["text"] or message["title"])[:1024], "priority": 1 if message["event"] in URGENT_EVENTS else 0,
+        }).encode()
     body = json.dumps(message).encode()
     if target["secret"]:
         headers["X-PyTorrent-Signature"] = "sha256=" + hmac.new(target["secret"].encode(), body, hashlib.sha256).hexdigest()
@@ -199,6 +213,9 @@ def _send(target: dict, message: dict) -> str:
     try:
         url, headers, body = _request(target, message)
         status = safe_http.post(url, body, headers=headers, timeout=10, allow_private=ALERTS_ALLOW_PRIVATE)
+        if target["kind"] == "pushover" and 400 <= status < 500:
+            reason = "the monthly limit is used up" if status == 429 else "check the application token and the user key"
+            return f"{PUSHOVER_REFUSED}: {reason} (status {status})"
         return "" if 200 <= status < 300 else f"The service answered with status {status}"
     except PermissionError:
         return "The address is in a local network, which is blocked"
@@ -292,7 +309,7 @@ def _deliver(now: float) -> None:
             continue
         error = _send(target, item["message"])
         _store_result(target["id"], error)
-        if error and item["attempt"] < len(RETRY_SECONDS):
+        if error and not error.startswith(PUSHOVER_REFUSED) and item["attempt"] < len(RETRY_SECONDS):
             _deliveries.append({**item, "attempt": item["attempt"] + 1, "due": time.monotonic() + RETRY_SECONDS[item["attempt"]]})
 
 

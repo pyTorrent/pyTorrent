@@ -16,7 +16,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from . import rtorrent, auth, disk_guard, operation_logs
+from . import rtorrent, auth, disk_guard, operation_logs, user_paths
 from .preferences import get_profile, get_profile_for_system
 from ..config import WORKERS
 from ..db import connect, utcnow, default_user_id
@@ -418,6 +418,7 @@ def prepare_jobs(specs: list[dict]) -> list[dict]:
     """Normalize job rows before any database write so batches can be inserted atomically."""
     # Note: system_managed is accepted only from internal call specifications and is persisted outside user-controlled payload JSON.
     prepared: list[dict] = []
+    checked_paths: set = set()
     for spec in specs or []:
         action_name = str(spec.get("action_name") or spec.get("action") or "").strip()
         if not action_name:
@@ -429,6 +430,12 @@ def prepare_jobs(specs: list[dict]) -> list[dict]:
         max_attempts = max(1, int(spec.get("max_attempts") or 2))
         force = bool(spec.get("force"))
         payload = _prepare_enqueue_payload(action_name, profile_id, dict(spec.get("payload") or {}), force)
+        if not spec.get("system_managed"):
+            try:
+                user_paths.require_allowed_for_job(profile_id, action_name, payload, user_id, checked_paths)
+            except rtorrent.RtorrentUnavailableError:
+                # The job checks it again when it starts.
+                pass
         # Note: Hash-based mutations are invalid without at least one torrent, independent of frontend selection guards.
         if action_name in HASH_REQUIRED_ACTIONS and not [h for h in (payload.get("hashes") or []) if str(h or "").strip()]:
             raise ValueError("At least one torrent hash is required")
@@ -618,6 +625,8 @@ def _execute(profile: dict, action_name: str, payload: dict, user_id: int | None
             transfer_checkpoint["stopped"] = stopped
         _checkpoint_job(str(job_id), next_state, current, total)
 
+    if not system_managed:
+        user_paths.require_allowed_for_job(int(profile["id"]), action_name, payload, int(user_id or default_user_id()))
     if action_name == "smart_queue_check":
         from . import smart_queue
         return smart_queue.check(profile, user_id=user_id or default_user_id(), force=True)
@@ -822,6 +831,10 @@ def _finish_running_job(job_id: str, profile: dict, job: dict, payload: dict, re
         return
     _notify_feature_terminal(job_id, job, payload, True, result=result or {})
     _record_job_event(profile["id"], job["action"], "done", payload, result=result or {}, job_id=job_id, user_id=int(job.get("user_id") or 0), actor_type=_job_actor_type(job))
+    action_name = str(job["action"] or "")
+    if action_name == "profile_transfer":
+        # Everybody who watches this profile gets the message, also without access to the other one.
+        result = _scrub_transfer_target_details(result)
     _emit("operation_finished", {
         "job_id": job_id,
         "action": job["action"],
@@ -832,7 +845,6 @@ def _finish_running_job(job_id: str, profile: dict, job: dict, payload: dict, re
         "result": result,
         **event_meta,
     })
-    action_name = str(job["action"] or "")
     _emit_disk_refresh_requested(int(profile["id"]), action_name, payload, result or {})
     defer_bulk_refresh = _defer_profile_transfer_bulk_refresh(job, action_name, payload)
     if not defer_bulk_refresh:

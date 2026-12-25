@@ -5,7 +5,7 @@ from time import time
 
 SUMMARY_CACHE_TTL_SECONDS = 60
 
-_SUMMARY_TYPES = ("all", "downloading", "queued", "seeding", "paused", "checking", "error", "post_check", "stopped")
+_SUMMARY_TYPES = ("all", "downloading", "queued", "seeding", "paused", "checking", "error", "missing_data", "stopped")
 _summary_cache: dict[int, dict] = {}
 _summary_lock = RLock()
 
@@ -21,7 +21,7 @@ def _number(row: dict, key: str) -> int:
 _ERROR_PATTERNS = ("error", "fail", "timeout", "timed out", "tracker", "could not", "couldn't", "cannot", "refused", "unreachable", "denied", "unregistered")
 _TYPE_BY_STATUS = {
     "Downloading": "downloading", "Queued": "queued", "Seeding": "seeding", "Paused": "paused",
-    "Checking": "checking", "Post-check": "post_check", "Stopped": "stopped",
+    "Checking": "checking", "Missing data": "missing_data", "Stopped": "stopped",
 }
 
 

@@ -3048,7 +3048,8 @@
                       "discord",
                       "ntfy",
                       "gotify",
-                      "telegram"
+                      "telegram",
+                      "pushover"
                     ]
                   },
                   "name": {
@@ -3157,7 +3158,8 @@
                       "discord",
                       "ntfy",
                       "gotify",
-                      "telegram"
+                      "telegram",
+                      "pushover"
                     ]
                   },
                   "name": {

@@ -20,6 +20,9 @@ Consequences that this module takes care of:
 * When a hash check ends, rTorrent activates every torrent with state 1, including paused ones.
 * ``d.stop`` and ``d.pause`` abort a running hash check and leave the torrent unverified.
 * ``d.pause`` does not survive an rTorrent restart.
+* rTorrent has no state for "was complete, but a check found missing or damaged data"; it looks like any
+  unfinished torrent. pyTorrent stops such a torrent and remembers it in ``PY_MISSING_DATA_FIELD``, until
+  the torrent is started or complete again. Nothing but a start by the user downloads the data again.
 * rTorrent up to 0.10 (libtorrent 0.13 and 0.14) can freeze for good when a running hash check is
   interrupted by ``d.stop``, ``d.pause``, ``d.close`` or ``d.erase``. It happened in about one of ten
   attempts on 0.9.7, 0.9.8 and 0.10.0, and never on 0.15.7 and newer. A check is therefore never
@@ -36,6 +39,7 @@ from .client import (
     job_heartbeat,
     POST_CHECK_DOWNLOAD_LABEL,
     PY_MANUAL_PAUSE_FIELD,
+    PY_MISSING_DATA_FIELD,
     ScgiRtorrentClient,
     is_rtorrent_unavailable_error,
 )
@@ -58,6 +62,7 @@ _STATE_FIELDS = (
     ("label", ("d.custom1",)),
     ("pause_marker", ("d.custom", PY_MANUAL_PAUSE_FIELD)),
     ("after_check", ("d.custom", PY_AFTER_CHECK_FIELD)),
+    ("missing_marker", ("d.custom", PY_MISSING_DATA_FIELD)),
     ("message", ("d.message",)),
 )
 _NUMERIC_STATE = {"state", "open", "active", "hashing", "hash_checked", "complete"}
@@ -104,8 +109,11 @@ def is_storage_error_message(message) -> bool:
     return bool(text) and not text.startswith("tracker:") and any(marker in text for marker in _STORAGE_ERROR_MARKERS)
 
 
+MISSING_DATA_STATUS = "Missing data"
+
+
 def classify(*, state: int, active: int, hashing: int, complete: int, label: str = "", message: str = "",
-             pause_marker: bool = False, check_failed: bool = False) -> dict:
+             pause_marker: bool = False, check_failed: bool = False, missing_marker: bool = False) -> dict:
     """Translate raw rTorrent flags into the single status used everywhere in pyTorrent."""
     state, active, hashing, complete = bool(state), bool(active), bool(hashing), bool(complete)
     labels = label_names(label)
@@ -114,17 +122,17 @@ def classify(*, state: int, active: int, hashing: int, complete: int, label: str
     inactive = state and not active and not checking
     error = check_failed or (inactive and not pause_marker and is_storage_error_message(message))
     paused = inactive and not error
-    # Post-check and Queued are pyTorrent holds on top of a stopped torrent.
-    post_check = not state and not checking and POST_CHECK_DOWNLOAD_LABEL in labels
-    queued = not state and not checking and not complete and not post_check and SMART_QUEUE_LABEL in labels
+    # Missing data and Queued are pyTorrent holds on top of a stopped, unfinished torrent.
+    missing_data = not state and not checking and not complete and (missing_marker or POST_CHECK_DOWNLOAD_LABEL in labels)
+    queued = not state and not checking and not complete and not missing_data and SMART_QUEUE_LABEL in labels
     if checking:
         status = "Checking"
     elif error:
         status = "Error"
     elif paused:
         status = "Paused"
-    elif post_check:
-        status = "Post-check"
+    elif missing_data:
+        status = MISSING_DATA_STATUS
     elif queued:
         status = "Queued"
     elif running:
@@ -133,7 +141,7 @@ def classify(*, state: int, active: int, hashing: int, complete: int, label: str
         status = "Stopped"
     return {
         "status": status, "checking": checking, "running": running, "paused": paused, "error_state": error,
-        "post_check": post_check, "queued": queued, "stopped": not state,
+        "missing_data": missing_data, "queued": queued, "stopped": not state,
     }
 
 
@@ -200,6 +208,7 @@ def read_states(c: ScgiRtorrentClient, hashes: list[str]) -> dict[str, dict | No
         item.update(classify(
             state=item["state"], active=item["active"], hashing=item["hashing"], complete=item["complete"],
             label=item["label"], message=item["message"], pause_marker=item["manual_pause"], check_failed=item["check_failed"],
+            missing_marker=item["missing_marker"].startswith("1"),
         ))
     return states
 
@@ -357,7 +366,7 @@ def _single(results: dict[str, dict]) -> dict:
 _START_HOLD_LABELS = {POST_CHECK_DOWNLOAD_LABEL, SMART_QUEUE_LABEL, SMART_QUEUE_STALLED_LABEL}
 
 
-def _clear_marker_commands(before: dict, remove_labels=frozenset({POST_CHECK_DOWNLOAD_LABEL}), add_label: str = "") -> list[tuple]:
+def _clear_marker_commands(before: dict, remove_labels=frozenset(), add_label: str = "") -> list[tuple]:
     commands: list[tuple] = []
     if before.get("manual_pause"):
         commands.append(("d.custom.set", PY_MANUAL_PAUSE_FIELD, ""))
@@ -377,6 +386,8 @@ _RESET_AND_START = [("d.stop",), ("d.close",), ("d.open",), ("d.start",)]
 
 def _plan_start(before: dict) -> tuple[list[tuple], str]:
     commands = _clear_marker_commands(before, _START_HOLD_LABELS)
+    if before.get("missing_marker"):
+        commands.append(("d.custom.set", PY_MISSING_DATA_FIELD, ""))
     if before["checking"]:
         # rTorrent starts the torrent by itself when the check ends, provided that state is 1.
         if not before["state"]:
@@ -454,10 +465,12 @@ def pause_many(c: ScgiRtorrentClient, hashes: list[str]) -> dict[str, dict]:
 
 
 def _plan_stop(before: dict, add_label: str = "", *, can_interrupt: bool = True) -> tuple[list[tuple], str]:
-    commands = _clear_marker_commands(before, _START_HOLD_LABELS if add_label else frozenset({POST_CHECK_DOWNLOAD_LABEL}), add_label)
+    commands = _clear_marker_commands(before, _START_HOLD_LABELS if add_label else frozenset(), add_label)
     if before["checking"] and not can_interrupt:
         commands = [item for item in commands if item[:2] != ("d.custom.set", PY_AFTER_CHECK_FIELD)]
-        commands.append(("d.custom.set", PY_AFTER_CHECK_FIELD, AFTER_CHECK_STOPPED))
+        # A torrent that was complete has to be marked when this check finds damage.
+        was_complete = parse_after_check(before.get("after_check") or "")[1]
+        commands.append(("d.custom.set", PY_AFTER_CHECK_FIELD, f"{AFTER_CHECK_STOPPED}:1" if was_complete else AFTER_CHECK_STOPPED))
     elif before["checking"]:
         # Stop cancels the check. d.stop alone is ignored when the torrent was not running before.
         commands += [("d.stop",), ("d.close",)]
@@ -478,7 +491,7 @@ def stop_many(c: ScgiRtorrentClient, hashes: list[str], *, guard=None, add_label
 
     def accepted(_h: str, state: dict) -> bool:
         if state["checking"]:
-            return state["after_check"] == AFTER_CHECK_STOPPED
+            return parse_after_check(state["after_check"])[0] == AFTER_CHECK_STOPPED
         return not state["state"] and not state["active"]
 
     results = _change_many(c, hashes, _guarded(plan, guard), accepted)
@@ -601,31 +614,37 @@ def finish_hash_check(c: ScgiRtorrentClient, torrent_hash: str, intent: str, *, 
         # Existing data was recognised for a torrent that was added stopped: seed it.
         result = start_or_resume_hash(c, h)
         return "start_seed_after_check", result["after"]
-    if damaged or (mode == AFTER_CHECK_STOPPED and was_complete is False and not complete):
-        # Never silently download data again. The torrent waits for a decision with a visible label.
-        labels = label_names(c.call("d.custom1", h))
-        if POST_CHECK_DOWNLOAD_LABEL not in labels:
-            labels.append(POST_CHECK_DOWNLOAD_LABEL)
-        _call_all(c, h, [clear, ("d.stop",), ("d.close",), ("d.custom1.set", label_value(labels))])
-        return "mark_post_check_waiting", read_state(c, h)
+    if damaged:
+        # Never silently download data again: the disk may only be unmounted. The torrent waits for the user.
+        _call_all(c, h, [("d.custom.set", PY_MISSING_DATA_FIELD, "1"), clear, ("d.stop",), ("d.close",)])
+        return "mark_missing_data", read_state(c, h)
     # A torrent that was stopped during its check still has state 1 here, and rTorrent has just started it.
     _call_all(c, h, [clear])
     return "keep_stopped_after_check", stop_hash(c, h)["after"]
 
 
-def clear_post_check_download_label(c: ScgiRtorrentClient, torrent_hash: str, current_label: str | None = None) -> bool:
-    h = str(torrent_hash or "")
-    labels = label_names(c.call("d.custom1", h) if current_label is None else current_label)
-    if POST_CHECK_DOWNLOAD_LABEL not in labels:
-        return False
-    c.call("d.custom1.set", h, label_value([x for x in labels if x != POST_CHECK_DOWNLOAD_LABEL]))
-    return True
+def update_missing_marker(c: ScgiRtorrentClient, row: dict) -> str:
+    """Drop the marker of a torrent that was started or completed, and replace the label of older versions."""
+    h, labels = str(row.get("hash") or ""), label_names(row.get("label"))
+    old_label = POST_CHECK_DOWNLOAD_LABEL in labels
+    if not old_label and not row.get("missing_marker"):
+        return ""
+    marker = "" if row.get("complete") or row.get("state") else "1"
+    if marker and not old_label:
+        return ""
+    commands: list[tuple] = [("d.custom.set", PY_MISSING_DATA_FIELD, marker)]
+    if old_label:
+        labels = [x for x in labels if x != POST_CHECK_DOWNLOAD_LABEL]
+        commands.append(("d.custom1.set", label_value(labels)))
+    _call_all(c, h, commands)
+    row.update({"missing_marker": marker, "label": label_value(labels), "missing_data": bool(marker)})
+    return "replace_post_check_label" if marker else "clear_missing_data"
 
 
 __all__ = [
     "AFTER_CHECK_PAUSED", "AFTER_CHECK_RUNNING", "AFTER_CHECK_STOPPED", "MissingTorrentError", "PY_AFTER_CHECK_FIELD",
-    "check_hash", "check_many", "classify", "clear_post_check_download_label", "edit_labels", "finish_hash_check",
+    "check_hash", "check_many", "classify", "edit_labels", "finish_hash_check",
     "is_missing_torrent_error", "is_storage_error_message", "label_category", "label_names", "label_value", "pause_hash", "pause_many",
     "pause_marker_value", "read_state", "read_states", "start_many", "start_or_resume_hash", "stop_hash", "stop_many",
-    "CHECK_FAILED_MESSAGE", "failed_checks", "can_interrupt_check", "wait_until_checked",
+    "CHECK_FAILED_MESSAGE", "MISSING_DATA_STATUS", "update_missing_marker", "failed_checks", "can_interrupt_check", "wait_until_checked",
 ]

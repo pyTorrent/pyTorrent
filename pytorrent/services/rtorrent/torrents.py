@@ -5,7 +5,7 @@ from .client import *
 from urllib.parse import unquote
 from .files import set_file_priorities
 from .state import *
-from .state import label_names as _label_names, label_value as _label_value, is_missing_torrent_error as _is_missing_info_hash_error
+from .state import is_missing_torrent_error as _is_missing_info_hash_error
 
 LOGGER = logging.getLogger(__name__)
 XMLRPC_DEFAULT_SIZE_LIMIT_BYTES = 512 * 1024
@@ -118,21 +118,9 @@ _AFTER_CHECK_MAX_ATTEMPTS = 3
 
 def _apply_state_to_row(row: dict, state: dict) -> None:
     """Refresh a list row after a state change made during the same poll."""
-    for key in ("state", "active", "open", "hashing", "complete", "label", "message", "status", "paused", "queued", "post_check", "after_check"):
+    for key in ("state", "active", "open", "hashing", "complete", "label", "message", "status", "paused", "queued", "missing_data", "missing_marker", "after_check"):
         if key in state:
             row[key] = state[key]
-
-
-def _cleanup_post_check_label_if_ready(c: ScgiRtorrentClient, row: dict) -> bool:
-    """Drop the temporary label once the torrent was started or completed."""
-    if POST_CHECK_DOWNLOAD_LABEL not in _label_names(row.get("label")) or row.get("hashing"):
-        return False
-    if not (row.get("complete") or row.get("state")):
-        return False
-    clear_post_check_download_label(c, str(row.get("hash") or ""), str(row.get("label") or ""))
-    row["label"] = _label_value([x for x in _label_names(row.get("label")) if x != POST_CHECK_DOWNLOAD_LABEL])
-    row["post_check"] = False
-    return True
 
 
 def _reconcile_pause_markers(c: ScgiRtorrentClient, rows: list[dict]) -> list[dict]:
@@ -188,8 +176,8 @@ def apply_post_check_policy(profile: dict, rows: list[dict], previous_rows: dict
                 _apply_state_to_row(row, state)
                 _AFTER_CHECK_ATTEMPTS.pop(key, None)
                 changes.append({"hash": h, "action": action_name, "complete": bool(row.get("complete")), "status": state.get("status")})
-            elif _cleanup_post_check_label_if_ready(c, row):
-                changes.append({"hash": h, "action": "remove_post_check_label"})
+            elif action_name := update_missing_marker(c, row):
+                changes.append({"hash": h, "action": action_name})
         except Exception as exc:
             if is_rtorrent_unavailable_error(exc):
                 # The intent stays stored in rTorrent, so the next refresh continues here.
@@ -216,6 +204,7 @@ LIVE_TORRENT_FIELDS = [
     "d.ratio=", "d.up.rate=", "d.down.rate=", "d.up.total=", "d.down.total=",
     "d.peers_connected=", "d.peers_complete=", "d.message=", "d.hashing=", "d.is_active=",
     "d.is_open=", "d.custom1=", f"d.custom={PY_MANUAL_PAUSE_FIELD}", f"d.custom={PY_AFTER_CHECK_FIELD}",
+    f"d.custom={PY_MISSING_DATA_FIELD}",
 ]
 
 TORRENT_FIELDS = LIVE_TORRENT_FIELDS + [
@@ -286,9 +275,11 @@ def _normalize_live(data: dict) -> dict:
     eta_seconds = int(remaining / down_rate) if down_rate > 0 else 0
     label, message = str(data.get("d.custom1=") or ""), str(data.get("d.message=") or "")
     pause_marker = str(data.get(f"d.custom={PY_MANUAL_PAUSE_FIELD}") or "").strip()
+    missing_marker = str(data.get(f"d.custom={PY_MISSING_DATA_FIELD}") or "").strip()
     state = classify(
         state=number("d.state="), active=number("d.is_active="), hashing=number("d.hashing="), complete=complete,
         label=label, message=message, pause_marker=pause_marker.startswith("1"), check_failed=bool(data.get("check_failed")),
+        missing_marker=missing_marker.startswith("1"),
     )
     return {
         "hash": str(data.get("d.hash=") or ""),
@@ -319,7 +310,8 @@ def _normalize_live(data: dict) -> dict:
         "message": message,
         "check_failed": bool(data.get("check_failed")),
         "status": state["status"],
-        "post_check": state["post_check"],
+        "missing_data": state["missing_data"],
+        "missing_marker": missing_marker,
         "hashing": number("d.hashing="),
         "pause_marker": pause_marker,
         "after_check": str(data.get(f"d.custom={PY_AFTER_CHECK_FIELD}") or "").strip(),

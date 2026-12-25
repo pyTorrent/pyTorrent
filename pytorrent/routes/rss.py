@@ -1,6 +1,8 @@
 from __future__ import annotations
 import re
+from urllib.parse import urlsplit
 from ._shared import *
+from ..services import auth, user_paths
 
 def _active_profile_or_400():
     profile = request_profile()
@@ -42,6 +44,10 @@ def rss_list():
         feeds = conn.execute("SELECT * FROM rss_feeds WHERE profile_id=? ORDER BY name", (pid,)).fetchall()
         rules = conn.execute("SELECT * FROM rss_rules WHERE profile_id=? ORDER BY name", (pid,)).fetchall()
         history = conn.execute("SELECT * FROM rss_history WHERE profile_id=? ORDER BY id DESC LIMIT 80", (pid,)).fetchall()
+    if not auth.can_write_profile(pid, auth.current_user_id()):
+        # The addresses usually contain the personal key of the tracker account.
+        feeds = [{**feed, "url": urlsplit(str(feed["url"] or "")).hostname or ""} for feed in feeds]
+        history = [{**item, "link": urlsplit(str(item["link"] or "")).hostname or ""} for item in history]
     return ok({"feeds": feeds, "rules": rules, "history": history})
 
 
@@ -98,6 +104,8 @@ def rss_rule_save():
         season, episode = _number(data, "season") or None, _number(data, "episode") or None
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
+    if data.get("enabled", True):
+        user_paths.require_allowed(profile, [data.get("save_path")], auth.current_user_id())
     values = (
         data.get("name") or "Rule",
         data.get("pattern") or ".*",

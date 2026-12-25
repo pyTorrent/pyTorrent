@@ -73,6 +73,9 @@ def test_trackers_are_read_in_batches(profile):
     (dict(state=1, active=0, hashing=1, complete=0), "checking"),
     (dict(state=0, active=0, hashing=0, complete=0), "stopped"),
     (dict(state=0, active=0, hashing=0, complete=0, label="Smart Queue Stopped"), "queued"),
+    (dict(state=0, active=0, hashing=0, complete=0, missing_marker=True), "missing_data"),
+    (dict(state=0, active=0, hashing=0, complete=0, label="Smart Queue Stopped", missing_marker=True), "missing_data"),
+    (dict(state=0, active=0, hashing=0, complete=1, missing_marker=True), "stopped"),
     (dict(state=1, active=0, hashing=1, complete=0, check_failed=True), None),
 ])
 def test_every_torrent_is_in_one_status_group(flags, group):

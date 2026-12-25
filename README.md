@@ -57,8 +57,8 @@ Full installer documentation: [`scripts/INSTALL.md`](scripts/INSTALL.md).
 - Download Planner with quiet hours, speed limits, CPU/disk protection and dry-run mode.
 - Adaptive Poller with configurable intervals and diagnostics.
 - Suggested rTorrent configurations for fast lines, thousands of torrents and small machines, with a check of the machine.
-- Problems view: tracker and disk errors of all torrents grouped by reason.
-- Alerts to a webhook, Discord, ntfy, Gotify or Telegram.
+- Problems view: tracker errors, disk errors and missing data of all torrents grouped by reason.
+- Alerts to a webhook, Discord, ntfy, Gotify, Telegram or Pushover.
 - Works as a download client of Sonarr, Radarr and other programs made for qBittorrent.
 - RSS tools, automation rules and cleanup helpers.
 - Torrent details: general data, files, peers, trackers and logs.
@@ -288,6 +288,14 @@ PYTORRENT_AUTH_PROVIDER=local
 ```
 
 The first `admin` account gets the password from `PYTORRENT_ADMIN_PASSWORD`. When it is empty, pyTorrent generates a random password and writes it to `initial_admin_password.txt` in the data directory; change it after the first login and delete the file. After several wrong passwords the login of that user is blocked for a while. A password change ends all other sessions of the user.
+
+What the rights mean:
+
+- **Read-only**: see the profile and download data. Addresses of RSS feeds are shortened to the host, because they usually contain a personal key.
+- **Full**: change everything in the profile, but store data only inside its download locations (the default directory and the additional locations). This also applies to RSS rules, ratio groups and automations.
+- **Administrator**: also choose the download locations and use any other path that rTorrent can write to.
+
+An automation that moves torrents to another profile has the rights of the person who saved it last. When this person loses the access or the account, the rule stops with an error until somebody with access saves it again.
 
 Reset a local user's password:
 
@@ -527,7 +535,7 @@ The session save interval can also be set there, without a restart. rTorrent for
 
 ## Alerts
 
-**Tools > Alerts** sends messages of a profile to a webhook, Discord, ntfy, Gotify or Telegram when a torrent finishes or fails, rTorrent stops answering for more than 3 minutes or answers again, a job fails, or the planner stops downloads because the disk is almost full. Several events within a few seconds are one message, and a failed delivery is repeated three times.
+**Tools > Alerts** sends messages of a profile to a webhook, Discord, ntfy, Gotify, Telegram or Pushover when a torrent finishes or fails, rTorrent stops answering for more than 3 minutes or answers again, a job fails, or the planner stops downloads because the disk is almost full. Several events within a few seconds are one message, and a failed delivery is repeated three times.
 
 Addresses and tokens are stored in the pyTorrent database and in application backups, and are never shown again in the browser. Only users with write access to the profile see the targets. Addresses in the local network are blocked unless `PYTORRENT_ALERTS_ALLOW_PRIVATE=true` is set. A webhook with a signing key gets the header `X-PyTorrent-Signature: sha256=<HMAC of the body>`.
 

@@ -333,6 +333,9 @@ def is_running_download(torrent: dict[str, Any]) -> bool:
 
 def is_waiting_download(torrent: dict[str, Any]) -> bool:
     """Return True for a stopped, unfinished torrent that Smart Queue may start."""
+    if torrent.get('missing_data'):
+        # It was complete, and a check found damage. Only the user decides to download the data again.
+        return False
     if _number(torrent, 'complete') or _is_checking(torrent) or torrent.get('paused') or _number(torrent, 'state'):
         return False
     # Priority "off" is the user's way to say that a torrent should not be downloaded.
@@ -584,6 +587,8 @@ def _start_guard(before: dict) -> str:
         return 'checking'
     if before['complete']:
         return 'complete'
+    if before['missing_data']:
+        return 'missing_data'
     return 'already_started' if before['state'] else ''
 
 

@@ -554,8 +554,10 @@ def record_cache_diff(profile_id: int, added: list[dict], removed: list[str], up
         is_complete = _torrent_complete(merged)
         if h and not was_complete and is_complete:
             entries.append(_entry(profile_id, "torrent_completed", f"Torrent completed: {old.get('name') or patch.get('name') or h}", source="poller", actor_type="system", torrent_hash=h, torrent_name=old.get("name") or patch.get("name"), details=_torrent_detail(old, patch)))
-        if h and old and str(old.get("status") or "") != "Error" and str(merged.get("status") or "") == "Error":
-            failed.append((h, str(merged.get("name") or h), str(merged.get("message") or "storage error"), _torrent_detail(old, patch)))
+        status = str(merged.get("status") or "")
+        if h and old and status in {"Error", "Missing data"} and str(old.get("status") or "") != status:
+            reason = str(merged.get("message") or "storage error") if status == "Error" else "the hash check found missing or damaged data"
+            failed.append((h, str(merged.get("name") or h), reason, _torrent_detail(old, patch)))
     for h, name, reason, details in failed[:MAX_ERROR_ROWS]:
         entries.append(_entry(profile_id, "torrent_error", f"Torrent stopped with an error: {name} ({reason})", severity="danger", source="poller", actor_type="system", torrent_hash=h, torrent_name=name, details=details))
     if len(failed) > MAX_ERROR_ROWS:

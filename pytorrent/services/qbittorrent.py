@@ -50,10 +50,12 @@ def cached_rows(profile: dict) -> dict[str, dict]:
     """Return the torrents by hash. A slow rTorrent delays the answer only for a moment."""
     profile_id = int(profile["id"])
     if torrent_cache.is_stale(profile_id, 10):
-        known = torrent_cache.age_seconds(profile_id) is not None
-        worker = threading.Thread(target=torrent_cache.refresh_if_stale, args=(dict(profile), 10), daemon=True)
+        age = torrent_cache.age_seconds(profile_id)
+        # Right after a start the poller is already reading the list, and that answer is worth waiting for.
+        usable = age is not None and age <= MAX_LIST_AGE_SECONDS
+        worker = threading.Thread(target=torrent_cache.refresh_if_stale, args=(dict(profile), 10, not usable), daemon=True)
         worker.start()
-        worker.join(4 if known else 30)
+        worker.join(4 if age is not None else 30)
     age = torrent_cache.age_seconds(profile_id)
     if age is None or age > MAX_LIST_AGE_SECONDS:
         raise ListUnavailable(torrent_cache.error(profile_id) or "rTorrent has not sent the torrent list yet")
@@ -108,6 +110,8 @@ def torrent_state(row: dict, *, moving: bool = False, forced: bool = False) -> s
         return "error"
     if moving:
         return "moving"
+    if row.get("missing_data"):
+        return "missingFiles"
     if is_metadata(row):
         return "pausedDL" if stopped else "metaDL"
     if complete:
@@ -118,7 +122,7 @@ def torrent_state(row: dict, *, moving: bool = False, forced: bool = False) -> s
         labels = label_names(row.get("label"))
         if SMART_QUEUE_STALLED_LABEL in labels:
             return "stalledDL"
-        return "queuedDL" if row.get("queued") or row.get("post_check") else "pausedDL"
+        return "queuedDL" if row.get("queued") else "pausedDL"
     return "forcedDL" if forced else "downloading" if row.get("down_rate") else "stalledDL"
 
 

@@ -7,7 +7,7 @@ import threading
 import uuid
 from ..config import SMART_QUEUE_LABEL, SMART_QUEUE_STALLED_LABEL
 from ..db import connect, default_user_id, utcnow
-from . import rtorrent, auth
+from . import rtorrent, auth, user_paths
 from .preferences import active_profile, get_profile, get_profile_for_system, get_disk_monitor_preferences, get_profile_disk_monitor_preferences, get_profile_runtime_stats, get_profile_storage_root_candidates
 from .profile_status_cache import get_status as get_profile_status
 from .torrent_cache import torrent_cache
@@ -268,6 +268,8 @@ def _validate_management_effects(profile_id: int, effects: list[dict[str, Any]],
     """Validate cross-profile effects while an authorized user creates or changes a rule."""
     # Note: Disabled rules may always be saved so access loss cannot prevent emergency disable; target RW is rechecked before enabling.
     for effect in effects:
+        if enabled and isinstance(effect, dict) and str(effect.get('type') or '') == 'move':
+            user_paths.require_allowed(get_profile_for_system(profile_id), [effect.get('path')], actor_id)
         if not isinstance(effect, dict) or str(effect.get('type') or '') != 'profile_transfer':
             continue
         target_mode = str(effect.get('target_mode') or 'fixed').strip().lower()
@@ -282,6 +284,8 @@ def _validate_management_effects(profile_id: int, effects: list[dict[str, Any]],
             raise ValueError('Automation target profile is invalid')
         if enabled and (not auth.can_write_profile(target_id, actor_id) or not get_profile(target_id, actor_id)):
             raise PermissionError('Write access to automation target profile is required')
+        if enabled and effect.get('move_data'):
+            user_paths.require_allowed(get_profile_for_system(target_id), [effect.get('target_path') or effect.get('path')], actor_id)
 
 
 def export_rules(profile_id: int, user_id: int | None = None) -> dict[str, Any]:
@@ -472,7 +476,10 @@ def _condition_true(t: dict[str, Any], cond: dict[str, Any]) -> bool | None:
     label, text = str(cond.get('label') or '').strip(), str(cond.get('text') or '').strip().lower()
     if typ == 'label_missing': return label not in _label_names(t.get('label')) if label else None
     if typ == 'label_has': return label in _label_names(t.get('label')) if label else None
-    if typ == 'status': return str(t.get('status') or '').lower() == str(cond.get('status') or '').lower()
+    if typ == 'status':
+        wanted = str(cond.get('status') or '').lower()
+        # Rules saved by older versions use the old name.
+        return str(t.get('status') or '').lower() == ('missing data' if wanted == 'post-check' else wanted)
     if typ == 'path_contains': return text in str(t.get('path') or '').lower() if text else None
     return None
 
@@ -594,9 +601,14 @@ def _path_inside_root(path: str, root: str) -> bool:
     root = _safe_remote_path(root)
     return bool(path and root and (path == root or path.startswith(root.rstrip('/') + '/')))
 
-def _automation_profile_transfer_payload(profile: dict[str, Any], eff: dict[str, Any], user_id: int, system_execution: bool = False, selection_user_id: int | None = None) -> dict[str, Any]:
+def _rule_author(rule: dict[str, Any]) -> int:
+    """Return who answers for the present content of a rule: the last person who saved it."""
+    return int(rule.get('updated_by_user_id') or rule.get('created_by_user_id') or 0)
+
+
+def _automation_profile_transfer_payload(profile: dict[str, Any], eff: dict[str, Any], user_id: int, system_execution: bool = False, author_id: int = 0) -> dict[str, Any]:
     """Validate automation profile-transfer settings with the same path semantics as the interactive transfer."""
-    # Note: Fixed scheduler targets keep persisted rule authority, while dynamic targets are reselected only from the rule creator's current RW profiles.
+    # A scheduled rule may write to another profile only as long as the person who saved it may do so.
     source_id = int(profile.get('id') or 0)
     if not system_execution and not auth.can_write_profile(source_id, user_id):
         raise PermissionError('Automation executor has no write access to source profile')
@@ -609,9 +621,11 @@ def _automation_profile_transfer_payload(profile: dict[str, Any], eff: dict[str,
             raise ValueError('Automation target profile is invalid')
         if not system_execution and not auth.can_write_profile(target_id, user_id):
             raise PermissionError('Automation executor has no write access to target profile')
+        if system_execution and not auth.can_write_profile(target_id, author_id or -1):
+            raise PermissionError('The person who saved this rule has no write access to the target profile. Somebody with access has to save the rule again')
         target_profile = get_profile_for_system(target_id) if system_execution else get_profile(target_id, user_id)
     else:
-        selector_id = int(selection_user_id or user_id or 0)
+        selector_id = int((author_id if system_execution else user_id) or 0)
         if not selector_id:
             raise PermissionError('Automation target profile selector has no user context')
         target_profile, _ = _select_automation_target_profile(source_id, selector_id, target_mode)
@@ -631,6 +645,8 @@ def _automation_profile_transfer_payload(profile: dict[str, Any], eff: dict[str,
             if clean and clean not in roots:
                 roots.append(clean)
         try:
+            if not user_paths.unrestricted(author_id):
+                raise PermissionError('Only an administrator may use the directories of the disk monitor')
             prefs = get_profile_disk_monitor_preferences(target_id) if system_execution else get_disk_monitor_preferences(target_id, user_id=user_id)
             for item in json.loads((prefs or {}).get('disk_monitor_paths_json') or '[]'):
                 clean = _safe_remote_path(str(item or ''))
@@ -727,13 +743,14 @@ def _apply_effects_bulk(c: Any, profile: dict[str, Any], torrents: list[dict[str
             target_hashes = outstanding('move', {'path': path})
             if not target_hashes:
                 continue
+            if _rule_author(rule):
+                user_paths.require_allowed(profile, [path], _rule_author(rule))
             state_known = False
             job_ids = plan_jobs('move', target_hashes, payload, {'effect_type': 'move'}, user_id)
             applied.append({'type': 'move', 'path': path, 'count': len(target_hashes), 'target_hashes': target_hashes, 'move_data': payload['move_data'], 'recheck': payload['recheck'], 'keep_seeding': payload['keep_seeding'], 'job_ids': job_ids})
         elif typ == 'profile_transfer':
             executor_id = int(user_id or _resolve_user_id(profile))
-            selector_id = int(rule.get('created_by_user_id') or executor_id) if system_execution else executor_id
-            payload = _automation_profile_transfer_payload(profile, eff, executor_id, system_execution, selector_id)
+            payload = _automation_profile_transfer_payload(profile, eff, executor_id, system_execution, _rule_author(rule))
             job_ids = plan_jobs('profile_transfer', hashes, payload, {'effect_type': 'profile_transfer'}, executor_id)
             applied.append({'type': 'profile_transfer', 'target_profile_id': payload['target_profile_id'], 'target_mode': payload['target_mode'], 'target_path': payload['target_path'], 'count': len(hashes), 'target_hashes': hashes, 'move_data': payload['move_data'], 'move_data_requested': payload['move_data_requested'], 'move_data_downgraded': payload['move_data_downgraded'], 'post_action': payload['post_action'], 'label_mode': payload['label_mode'], 'label': payload['label_value'], 'job_ids': job_ids})
         elif typ in {'add_label', 'remove_label', 'set_labels'}:

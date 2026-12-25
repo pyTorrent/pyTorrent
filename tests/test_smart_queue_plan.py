@@ -107,3 +107,9 @@ def test_start_next_puts_a_torrent_first():
     busy = [torrent("a", True, down_rate=9000), torrent("b", True, down_rate=9000)]
     result = plan(busy + rows, asked)
     assert not result["start"] and not result["overflow"] and names(result["ready"])[:2] == ["first", "second"]
+
+
+def test_damaged_torrent_is_never_started():
+    rows = [dict(torrent("damaged"), missing_data=True), torrent("waiting")]
+    result = plan(rows)
+    assert [item["hash"] for item in result["start"]] == [torrent("waiting")["hash"]]

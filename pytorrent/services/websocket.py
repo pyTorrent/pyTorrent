@@ -95,6 +95,8 @@ def invalidate_profile_poller_runtime(profile_id: int) -> int:
 
 _socket_profiles: dict[str, int] = {}
 _profile_socket_counts: dict[int, int] = {}
+_socket_logins: dict[str, tuple[int, str]] = {}
+_LOGIN_CHECK_SECONDS = 10.0
 _socket_profile_lock = threading.Lock()
 
 
@@ -104,7 +106,9 @@ def _register_profile_socket(profile_id: int) -> None:
     if not sid:
         return
     profile_id = int(profile_id)
+    login = auth.login_snapshot()
     with _socket_profile_lock:
+        _socket_logins[sid] = login
         previous = _socket_profiles.get(sid)
         if previous == profile_id:
             return
@@ -121,11 +125,27 @@ def _unregister_profile_socket() -> None:
     if not sid:
         return
     with _socket_profile_lock:
+        _socket_logins.pop(sid, None)
         profile_id = _socket_profiles.pop(sid, None)
         if not profile_id:
             return
         _profile_socket_counts[profile_id] = max(0, int(_profile_socket_counts.get(profile_id, 0) or 0) - 1)
         poller_control.set_connected_clients(profile_id, _profile_socket_counts[profile_id])
+
+
+def _disconnect_outdated_logins(socketio) -> None:
+    """End connections whose user lost the profile, was blocked or got a new password since they were made."""
+    if not auth.enabled():
+        return
+    with _socket_profile_lock:
+        sockets = [(sid, _socket_logins.get(sid, (0, "")), profile_id) for sid, profile_id in _socket_profiles.items()]
+    valid: dict[tuple, bool] = {}
+    for sid, login, profile_id in sockets:
+        key = (login, profile_id)
+        if key not in valid:
+            valid[key] = auth.login_still_valid(login, profile_id)
+        if not valid[key]:
+            socketio.server.disconnect(sid, namespace="/")
 
 
 def _apply_configured_speed_limits(profile: dict) -> None:
@@ -571,8 +591,12 @@ def register_socketio_handlers(socketio):
         return max(poller_control.MIN_POLL_INTERVAL_SECONDS, min(10.0, next_sleep - (time.monotonic() - loop_started)))
 
     def poller():
+        checked_at = 0.0
         while True:
             try:
+                if time.monotonic() - checked_at >= _LOGIN_CHECK_SECONDS:
+                    checked_at = time.monotonic()
+                    _disconnect_outdated_logins(socketio)
                 wait = poll_due_profiles()
             except Exception:
                 # A locked database or a broken profile row must not end polling for the whole process.

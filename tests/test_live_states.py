@@ -7,6 +7,7 @@ import pytest
 from live import make_torrent, targets, wait_for
 from pytorrent.services import rtorrent
 from pytorrent.services.rtorrent import state as st
+from pytorrent.services.smart_queue import _start_guard, is_waiting_download
 
 pytestmark = pytest.mark.skipif(not targets(), reason="PYTORRENT_TEST_SCGI is not set")
 
@@ -115,10 +116,57 @@ def test_recheck_finds_damage(rt):
         handle.seek(1024 * 1024)
         handle.write(b"x" * 1000)
     rt.do("recheck", h)
-    assert rt.settle(h)["status"] == "Post-check"
+    assert rt.settle(h)["status"] == "Missing data"
+    row = rt.row(h)
+    assert row["missing_data"] and row["label"] == "" and not is_waiting_download(row)
+    # Smart Queue asks again right before the start; its guard has to refuse as well.
+    assert st.start_many(rt.client, [h], guard=_start_guard)[h]["skipped"] == "missing_data"
+    # Neither a stop nor another check hides the damage.
+    rt.do("stop", h)
+    rt.do("recheck", h)
+    assert rt.settle(h)["status"] == "Missing data"
     assert rt.do("start", h)["count"] == 1
     row = rt.row(h)
-    assert row["status"] == "Downloading" and row["label"] == ""
+    assert row["status"] == "Downloading" and not row["missing_marker"]
+    rt.do("stop", h)
+    assert rt.row(h)["status"] == "Stopped"
+
+
+def test_repaired_data_clears_the_mark(rt):
+    h = rt.add()
+    path = rt.client.call("d.base_path", h)
+    with open(path, "r+b") as handle:
+        original = handle.read(1000)
+        handle.seek(0)
+        handle.write(b"x" * 1000)
+    rt.do("recheck", h)
+    assert rt.settle(h)["status"] == "Missing data"
+    with open(path, "r+b") as handle:
+        handle.write(original)
+    rt.do("recheck", h)
+    assert rt.settle(h)["status"] == "Seeding"
+    rt.poll()
+    assert not rt.row(h)["missing_marker"]
+
+
+def test_check_of_a_stopped_unfinished_torrent_changes_nothing(rt):
+    h = rt.add(start=False, complete=False)
+    assert rt.row(h)["status"] == "Stopped"
+    rt.do("recheck", h)
+    assert rt.settle(h)["status"] == "Stopped"
+    row = rt.row(h)
+    assert row["label"] == "" and not row["missing_marker"] and is_waiting_download(row)
+
+
+def test_label_of_older_versions_is_replaced(rt):
+    h, seeding = rt.add(start=False, complete=False), rt.add()
+    rt.client.call("d.custom1.set", h, "films, To download after check")
+    rt.client.call("d.custom1.set", seeding, "To download after check")
+    assert rt.row(h)["status"] == "Missing data" and rt.row(seeding)["status"] == "Seeding"
+    rt.poll()
+    row = rt.row(h)
+    assert row["status"] == "Missing data" and row["label"] == "films" and row["missing_marker"] == "1"
+    assert rt.row(seeding)["label"] == "" and not rt.row(seeding)["missing_marker"]
 
 
 def test_existing_data_added_stopped_is_seeded_after_recheck(rt):

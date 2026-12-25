@@ -228,6 +228,28 @@ def live(request, app, monkeypatch):
     torrent_cache.clear_profile(1)
 
 
+def test_first_list_is_waited_for(app, monkeypatch):
+    """Sonarr asks while the poller is still reading the list for the first time."""
+    reading = threading.Event()
+
+    def slow_list(profile):
+        reading.set()
+        time.sleep(0.5)
+        return [{"hash": "A" * 40, "name": "x"}]
+
+    monkeypatch.setattr(rtorrent, "list_torrents", slow_list)
+    monkeypatch.setattr(rtorrent, "apply_post_check_policy", lambda *args: [])
+    profile = {"id": 9301, "scgi_url": "scgi://127.0.0.1:1", "name": "slow"}
+    poller = threading.Thread(target=torrent_cache.refresh, args=(profile,))
+    poller.start()
+    try:
+        assert reading.wait(5)
+        assert list(qbt.cached_rows(profile)) == ["A" * 40]
+    finally:
+        poller.join()
+        torrent_cache.clear_profile(9301)
+
+
 def info(client, h, **query):
     return next((t for t in client.get("/api/v2/torrents/info", query_string=query).get_json() if t["hash"] == h.lower()), None)
 
@@ -263,7 +285,8 @@ def test_the_way_of_sonarr_and_radarr(live):
         client.post("/api/v2/torrents/setCategory", data={"hashes": h.lower(), "category": "tv-imported"})
         assert rtorrent.client_for(profile).call("d.custom1", h) == "tv-imported"
         assert wait_for(lambda: (torrent_cache.refresh(profile), info(client, h)["state"])[1] == "forcedUP", 20)
-        assert qbt.check_limits(profile) == [h]
+        # The application checks every minute, so a torrent that is just changing its state waits for the next check.
+        assert wait_for(lambda: (torrent_cache.refresh(profile), qbt.check_limits(profile))[1] == [h]), (torrent_cache.snapshot(1), qbt._stored(1))
         assert wait_for(lambda: (torrent_cache.refresh(profile), info(client, h)["state"])[1] == "pausedUP", 20)
         assert client.post("/api/v2/torrents/delete", data={"hashes": h.lower(), "deleteFiles": "true"}).status_code == 200
         assert wait_for(lambda: not (directory / name).exists())

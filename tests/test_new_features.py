@@ -64,13 +64,14 @@ def test_problems_are_grouped(app, monkeypatch):
     rows = [{"hash": f"{i:040X}", "name": f"t{i}", "status": "Seeding", "message": f"Tracker: [Timed out after {10000 + i} ms]"} for i in range(500)]
     rows += [{"hash": "A" * 40, "name": "gone", "status": "Seeding", "message": 'Tracker: [Failure reason "Unregistered torrent"]'},
              {"hash": "B" * 40, "name": "disk", "status": "Error", "message": "No space left on device"},
+             {"hash": "D" * 40, "name": "damaged", "status": "Missing data", "message": ""},
              {"hash": "C" * 40, "name": "fine", "status": "Seeding", "message": ""}]
     monkeypatch.setattr(torrent_problems.torrent_cache, "snapshot", lambda profile_id: rows)
     result = torrent_problems.summary(1)
-    assert [(group["kind"], group["count"]) for group in result["groups"]] == [("storage", 1), ("deleted", 1), ("connection", 500)]
-    assert result["torrent_count"] == 502
+    assert [(group["kind"], group["count"]) for group in result["groups"]] == [("storage", 1), ("missing", 1), ("deleted", 1), ("connection", 500)]
+    assert result["torrent_count"] == 503
     response = app.test_client().get("/api/torrents/problems?profile_id=1")
-    assert response.get_json()["problems"]["group_count"] == 3
+    assert response.get_json()["problems"]["group_count"] == 4
 
 
 @pytest.mark.parametrize("message, kind", [
@@ -148,6 +149,29 @@ def test_failed_delivery_is_repeated_and_shown(app, receiver):
     assert requests[-1][1]["Authorization"] == "Bearer tk_secret"
 
 
+def test_pushover_message_is_cut_and_a_refused_one_is_not_repeated(app, monkeypatch):
+    sent, status = [], [200]
+    monkeypatch.setattr(alerts.safe_http, "post", lambda url, body, **_kwargs: sent.append((url, json.loads(body))) or status[0])
+    monkeypatch.setattr(alerts, "_run", lambda: None)
+    alerts._pending.clear()
+    alerts._deliveries.clear()
+    with db.connect() as conn:
+        conn.execute("DELETE FROM alert_targets")
+    alerts.save_target(1, {"kind": "pushover", "secret": "a" * 30, "recipient": "u" * 30, "events": ["completed", "disk_full"]})
+    alerts.report(1, "completed", ["ż" * 290] * 9)
+    alerts.report(1, "disk_full", ["full"])
+    now = alerts.time.monotonic() + 60
+    alerts._collect(now)
+    alerts._deliver(now)
+    assert {url for url, _body in sent} == {"https://api.pushover.net/1/messages.json"}
+    assert [(body["token"], body["user"], body["priority"], len(body["message"])) for _url, body in sent] == [("a" * 30, "u" * 30, 0, 1024), ("a" * 30, "u" * 30, 1, 4)]
+    status[0] = 400
+    alerts.report(1, "completed", ["x"])
+    alerts._collect(now + 60)
+    alerts._deliver(now + 60)
+    assert not alerts._deliveries and "user key" in alerts.list_targets(1)[0]["last_error"]
+
+
 def test_secrets_stay_on_the_server(app, receiver):
     url, _requests, _handler = receiver
     target = alerts.save_target(1, {"kind": "webhook", "url": f"{url}/private-path", "secret": "hidden", "events": ["completed"]})
@@ -167,6 +191,7 @@ def test_secrets_stay_on_the_server(app, receiver):
     {"kind": "discord", "url": "https://example.com/api/webhooks/1"}, {"kind": "webhook", "url": "http://100.64.0.1/"}, {"kind": "webhook", "url": "http://[::ffff:127.0.0.1]/"},
     {"kind": "ntfy", "url": "https://ntfy.sh/a", "secret": "a\r\nX: y"}, {"kind": "telegram", "secret": "x/../y", "recipient": "1"},
     {"kind": "telegram", "secret": "123:" + "a" * 35, "recipient": "a b"}, {"kind": "nope"},
+    {"kind": "pushover", "secret": "a" * 29, "recipient": "u" * 30}, {"kind": "pushover", "secret": "a" * 30},
 ])
 def test_unsafe_targets_are_refused(app, data):
     with pytest.raises(ValueError):

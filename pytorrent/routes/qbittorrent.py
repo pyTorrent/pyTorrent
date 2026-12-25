@@ -218,7 +218,7 @@ _FILTERS = {
     "inactive": lambda t: not (t["state"] in _ACTIVE or t["dlspeed"] or t["upspeed"]),
     "stalled": lambda t: t["state"] in {"stalledDL", "stalledUP"}, "stalled_uploading": lambda t: t["state"] == "stalledUP",
     "stalled_downloading": lambda t: t["state"] == "stalledDL", "checking": lambda t: t["state"].startswith("checking"),
-    "moving": lambda t: t["state"] == "moving", "errored": lambda t: t["state"] == "error",
+    "moving": lambda t: t["state"] == "moving", "errored": lambda t: t["state"] in {"error", "missingFiles"},
 }
 
 

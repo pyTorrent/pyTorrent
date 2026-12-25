@@ -436,6 +436,25 @@ def _rewrite_profile_row(table: str, row: dict, user_id: int, target_profile_id:
     return clean
 
 
+def _without_admin_settings(tables: dict, target: dict, user_id: int, source_profile_id: int) -> dict:
+    """Keep what only an administrator may change as it is now and refuse paths the user must not use."""
+    from . import user_paths
+    tables, profile_id = dict(tables), int(target["id"])
+    if "rss_feeds" in tables and not auth.can_write_profile(source_profile_id, user_id):
+        raise PermissionError("Write access to the profile of this backup is required, because feed addresses can contain personal keys")
+    user_paths.require_allowed(target, [row.get("move_path") for row in tables.get("ratio_groups") or [] if row.get("enabled") and row.get("action") == "move"], user_id)
+    user_paths.require_allowed(target, [row.get("save_path") for row in tables.get("rss_rules") or [] if row.get("enabled")], user_id)
+    with connect() as conn:
+        disks = _table_rows(conn, "disk_monitor_preferences", "profile_id=?", (profile_id,))
+        overrides = _table_rows(conn, "rtorrent_config_overrides", "profile_id=?", (profile_id,))
+    if "disk_monitor_preferences" in tables:
+        roots = disks[0].get("storage_roots_json") if disks else "[]"
+        tables["disk_monitor_preferences"] = [{**row, "storage_roots_json": roots} for row in tables["disk_monitor_preferences"] or []] or disks
+    if "rtorrent_config_overrides" in tables:
+        tables["rtorrent_config_overrides"] = [row for row in tables["rtorrent_config_overrides"] or [] if row.get("key") not in user_paths.ADMIN_CONFIG_KEYS] + [row for row in overrides if row.get("key") in user_paths.ADMIN_CONFIG_KEYS]
+    return tables
+
+
 def restore_profile_backup(backup_id: int, target_profile_id: int, user_id: int | None = None) -> dict:
     """Restore portable profile settings using source-read/target-write authorization."""
     # Note: Non-admin restores cannot replace rTorrent connection/worker profile fields, and automation rules pass current target authorization before insert.
@@ -455,6 +474,8 @@ def restore_profile_backup(backup_id: int, target_profile_id: int, user_id: int 
         raise ValueError("Target profile does not exist")
     actor_is_admin = (not auth.enabled()) or bool(actor and actor.get("role") == "admin" and int(actor.get("is_active") or 0))
     restored: dict[str, int] = {}
+    if not actor_is_admin:
+        tables = _without_admin_settings(tables, dict(target_profile), int(user_id), int(payload.get("source_profile_id") or 0))
     with connect() as conn:
         conn.execute("PRAGMA foreign_keys = OFF")
         for table in PROFILE_BACKUP_TABLES:
@@ -630,7 +651,7 @@ def save_auto_backup_settings(data: dict, user_id: int | None = None, backup_typ
         "enabled": bool(data.get("enabled")),
         "interval_hours": max(1, int(data.get("interval_hours") or current["interval_hours"])),
         "retention_days": max(1, int(data.get("retention_days") or current["retention_days"])),
-        "last_run_at": data.get("last_run_at", current.get("last_run_at")),
+        "last_run_at": current.get("last_run_at"),
     }
     key = _settings_row_key(user_id, backup_type, profile_id)
     with connect() as conn:

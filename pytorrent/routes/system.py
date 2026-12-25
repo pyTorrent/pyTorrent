@@ -6,7 +6,7 @@ import posixpath
 
 from flask import g
 
-from ..services import operation_logs, connection_diagnostics, rtorrent_activity
+from ..services import operation_logs, connection_diagnostics, rtorrent_activity, user_paths
 from ..services.frontend_assets import static_hash
 from ..utils import process_cpu_percent
 
@@ -182,6 +182,9 @@ def app_status():
         "profile": auth.public_profile(profile),
         "scgi": None,
     }
+    if not is_admin():
+        for key in ("pid", "platform", "executable"):
+            status["pytorrent"].pop(key)
     if include_cleanup:
         status["cleanup"] = cleanup_summary()
     if profile:
@@ -768,7 +771,11 @@ def rtorrent_config_get():
     if not profile:
         return jsonify({'ok': False, 'error': 'No profile'}), 400
     try:
-        return ok({'config': rtorrent.get_config(profile)})
+        config = rtorrent.get_config(profile)
+        if not is_admin():
+            for field in config['fields']:
+                field['readonly'] = bool(field.get('readonly')) or field['key'] in user_paths.ADMIN_CONFIG_KEYS
+        return ok({'config': config})
     except Exception as exc:
         return jsonify({'ok': False, 'error': str(exc)}), 500
 
@@ -780,12 +787,15 @@ def rtorrent_config_save():
         return jsonify({'ok': False, 'error': 'No profile'}), 400
     try:
         data = request.get_json(silent=True) or {}
+        user_paths.require_config_allowed([*(data.get('values') or {}), *(data.get('clear_keys') or [])], auth.current_user_id())
         result = rtorrent.set_config(profile, data.get('values') or {}, bool(data.get('apply_now', True)), bool(data.get('apply_on_start')), data.get('clear_keys') or [])
         if not result.get('ok'):
             labels = {field['key']: field['label'] for field in rtorrent.RTORRENT_CONFIG_FIELDS}
             failed = '; '.join(f"{labels.get(item['key'], item['key'])}: {item['error']}" for item in result.get('errors') or [])
             return jsonify({'ok': False, 'error': f"{len(result.get('updated') or [])} setting(s) were saved, these were not: {failed}", 'result': result}), 400
         return ok({'result': result})
+    except PermissionError as exc:
+        return jsonify({'ok': False, 'error': str(exc)}), 403
     except ValueError as exc:
         return jsonify({'ok': False, 'error': str(exc)}), 400
     except Exception as exc:

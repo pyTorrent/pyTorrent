@@ -232,7 +232,8 @@ def _unique_hashes(values: list[str]) -> list[str]:
 
 
 def enrich_bulk_payload(profile: dict, action_name: str, data: dict) -> dict:
-    payload = dict(data or {})
+    # These keys decide about the order of the queue and the state of a job, so a request must not set them.
+    payload = {key: value for key, value in (data or {}).items() if key not in {"force_job", "priority_job", "force_reason", "requires_order", "source"} and not str(key).startswith("__")}
     hashes = payload.get("hashes") or []
     if isinstance(hashes, str):
         hashes = [hashes]

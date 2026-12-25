@@ -85,7 +85,6 @@ PROFILE_READONLY_POST_PATHS = {
     "/api/torrents/torrent-files.zip/link",
     "/api/torrents/torrent-files.zip",
     "/api/smart-queue/dry-run",
-    "/api/rss/rules/test",
     "/api/rtorrent-config/generate",
 }
 
@@ -419,10 +418,39 @@ def writable_profile_ids(user_id: int | None = None) -> set[int] | None:
             return set()
         if user.get("role") == "admin":
             return None
-        rows = conn.execute("SELECT profile_id FROM user_profile_permissions WHERE user_id=? AND access_level='full'", (uid,)).fetchall()
-    if any(int(row.get("profile_id") or 0) == 0 for row in rows):
-        return None
-    return {int(row.get("profile_id") or 0) for row in rows}
+        levels = {int(row["profile_id"] or 0): row["access_level"] == "full" for row in conn.execute("SELECT profile_id,access_level FROM user_profile_permissions WHERE user_id=?", (uid,)).fetchall()}
+        # The same rule as in can_write_profile(): the entry of a profile wins over the entry for all profiles.
+        known = [int(row["id"]) for row in conn.execute("SELECT id FROM rtorrent_profiles").fetchall()] if 0 in levels else [pid for pid in levels]
+    return {pid for pid in known if levels.get(pid, levels.get(0, False))}
+
+
+def user_is_admin(user_id: int | None) -> bool:
+    """Like is_admin(), for work that runs outside the request of that user."""
+    if not enabled():
+        return True
+    with connect() as conn:
+        row = conn.execute("SELECT role,is_active FROM users WHERE id=?", (int(user_id or 0),)).fetchone()
+    return bool(row and row.get("role") == "admin" and int(row.get("is_active") or 0))
+
+
+def login_snapshot() -> tuple[int, str]:
+    """Describe the login of this request, so a lasting connection can be checked later."""
+    user_id = current_user_id()
+    local = enabled() and not uses_external_provider() and not auth_bypassed_request() and not getattr(g, "api_user_id", None)
+    return user_id, str(session.get("stamp") or "") if local else ""
+
+
+def login_still_valid(snapshot: tuple[int, str], profile_id: int) -> bool:
+    """Return False after a password change, a block of the account or the loss of the profile."""
+    user_id, stamp = snapshot
+    if not enabled():
+        return True
+    with connect() as conn:
+        row = conn.execute("SELECT password_hash FROM users WHERE id=? AND is_active=1", (int(user_id or 0),)).fetchone()
+    if not row or (stamp and not hmac.compare_digest(stamp, _session_stamp(row.get("password_hash")))):
+        return False
+    return can_access_profile(profile_id, user_id)
+
 
 def require_admin() -> None:
     if enabled() and not is_admin():
@@ -444,13 +472,8 @@ def public_profile(profile: dict[str, Any] | None) -> dict[str, Any] | None:
 def capabilities(profile_id: int | None = None, user_id: int | None = None) -> dict[str, bool]:
     """Return backend-owned authorization capabilities for UI hints and API clients."""
     # Note: These flags mirror backend guards; JavaScript may hide controls but never grants authority from them.
-    uid = int(user_id or current_user_id() or default_user_id())
-    if not enabled():
-        can_admin = True
-    else:
-        with connect() as conn:
-            user = conn.execute("SELECT role,is_active FROM users WHERE id=?", (uid,)).fetchone()
-        can_admin = bool(user and user.get("role") == "admin" and int(user.get("is_active") or 0))
+    uid = int(user_id or current_user_id() or 0)
+    can_admin = user_is_admin(uid)
     can_read = bool(profile_id and can_access_profile(profile_id, uid)) if profile_id else False
     can_write = bool(profile_id and can_write_profile(profile_id, uid)) if profile_id else False
     return {

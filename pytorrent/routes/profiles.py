@@ -4,7 +4,7 @@ import threading
 
 from ._shared import *
 from ..services.rtorrent.diagnostics import profile_diagnostics, passive_profile_diagnostics
-from ..services import auth
+from ..services import auth, user_paths
 from ..services.deletion import DeletionError
 from ..utils import human_size
 
@@ -305,6 +305,9 @@ def ratio_groups_save():
         return jsonify({"ok": False, "error": f"Unknown action: {action}"}), 400
     if action == "move" and not str(data.get("move_path") or "").strip().startswith("/"):
         return jsonify({"ok": False, "error": "Enter the full path for the move action"}), 400
+
+    if action == "move" and data.get("enabled", True):
+        user_paths.require_allowed(profile, [data.get("move_path")], default_user_id())
 
     def number(key, default, kind=int):
         # Zero is a real value here: it turns the condition off.
