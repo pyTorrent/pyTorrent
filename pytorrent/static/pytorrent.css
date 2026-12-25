@@ -155,7 +155,6 @@ html[data-ui-framework="pytorrent"][data-bs-theme="dark"] {
   --pytorrent-table-header-idle-bg: transparent;
   --pytorrent-table-header-idle-shadow: none;
   --pytorrent-table-header-shadow: 0 3px 8px rgba(0, 0, 0, 0.08);
-  --pytorrent-selected-accent-width: 3px;
   --pytorrent-details-bg: color-mix(in srgb, var(--pt-surface) 78%, transparent);
   --pytorrent-backdrop-filter: none;
 }

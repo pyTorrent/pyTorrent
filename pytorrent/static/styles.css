@@ -41,7 +41,6 @@
   --pytorrent-table-header-idle-bg: var(--pytorrent-table-header-bg);
   --pytorrent-table-header-idle-shadow: 0 3px 8px rgba(0, 0, 0, 0.08);
   --pytorrent-table-header-shadow: 0 3px 8px rgba(0, 0, 0, 0.08);
-  --pytorrent-selected-accent-width: 3px;
   --pytorrent-details-bg: rgba(var(--bs-secondary-bg-rgb), 0.78);
   --pytorrent-backdrop-filter: none;
   --app-scrollbar-size: 8px;
@@ -807,7 +806,7 @@ body {
   height: var(--torrent-row-height);
 }
 
-/* Note: Row hover, separators and the selected accent stay on table cells so virtualized rows keep their layout. */
+/* Note: Row hover, separators and the selection stay on table cells so virtualized rows keep their layout. */
 .torrent-table tbody tr>td {
   border-bottom-color: color-mix(in srgb, var(--bs-border-color) 62%, transparent);
   transition: background-color 0.1s ease;
@@ -854,10 +853,6 @@ body {
 
 .torrent-table tbody tr.selected:hover td {
   background: color-mix(in srgb, var(--bs-primary-bg-subtle) 88%, var(--bs-primary) 12%);
-}
-
-.torrent-table tbody tr.selected td:first-child {
-  box-shadow: inset var(--pytorrent-selected-accent-width, 3px) 0 0 var(--bs-primary);
 }
 
 .torrent-table .sel {
@@ -1655,7 +1650,6 @@ html[data-ui-framework="pytorrent"] .modal-dialog-scrollable .modal-content {
   color: var(--bs-body-color);
   background: color-mix(in srgb, rgb(var(--toast-accent-rgb)) 12%, var(--bs-body-bg));
   border: 1px solid color-mix(in srgb, rgb(var(--toast-accent-rgb)) 44%, var(--bs-border-color));
-  border-left: max(2px, calc(4px * var(--ui-scale))) solid rgb(var(--toast-accent-rgb));
   border-radius: var(--pytorrent-native-surface-radius, calc(10px * var(--ui-scale)));
   box-shadow: 0 calc(10px * var(--ui-scale)) calc(30px * var(--ui-scale)) rgba(0, 0, 0, 0.26);
   pointer-events: auto;
@@ -6931,7 +6925,6 @@ body,
 #toolsModal .tools-nav .nav-link.active {
   background: var(--bs-primary-bg-subtle);
   border-color: rgba(var(--bs-primary-rgb), 0.34);
-  box-shadow: inset 3px 0 0 var(--bs-primary);
   color: var(--bs-primary-text-emphasis);
   font-weight: 600;
 }
@@ -8779,8 +8772,7 @@ body.compact-torrent-list .mobile-progress .torrent-progress {
 }
 
 .profile-transfer-card.active {
-  background: color-mix(in srgb, var(--bs-primary) 10%, var(--bs-body-bg));
-  box-shadow: inset 3px 0 0 var(--bs-primary);
+  background: color-mix(in srgb, var(--bs-primary) 16%, var(--bs-body-bg));
 }
 
 .profile-transfer-card span {
