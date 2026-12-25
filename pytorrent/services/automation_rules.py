@@ -5,6 +5,7 @@ import json
 import random
 import threading
 import uuid
+from ..config import SMART_QUEUE_LABEL, SMART_QUEUE_STALLED_LABEL
 from ..db import connect, default_user_id, utcnow
 from . import rtorrent, auth
 from .preferences import active_profile, get_profile, get_profile_for_system, get_disk_monitor_preferences, get_profile_disk_monitor_preferences, get_profile_runtime_stats, get_profile_storage_root_candidates
@@ -13,7 +14,7 @@ from .torrent_cache import torrent_cache
 from .workers import enqueue_many
 
 AUTOMATION_JOB_CHUNK_SIZE = 100
-AUTOMATION_LIGHT_ACTIONS = {'start', 'stop', 'pause', 'resume', 'set_label'}
+AUTOMATION_LIGHT_ACTIONS = {'start', 'stop', 'pause', 'resume', 'edit_labels'}
 AUTOMATION_PROFILE_TARGET_MODES = {'fixed', 'least_active', 'least_speed', 'least_data', 'least_torrents', 'balanced'}
 _CHECK_LOCKS: dict[tuple[int, int | None], threading.Lock] = {}
 _CHECK_LOCKS_GUARD = threading.Lock()
@@ -300,10 +301,7 @@ def import_rules(profile_id: int, payload: dict[str, Any] | list[Any], user_id: 
         if not isinstance(raw, dict):
             continue
         rule = _portable_rule(raw)
-        if not isinstance(rule.get('conditions'), list) or not rule.get('conditions'):
-            raise ValueError('Rule needs at least one condition')
-        if not isinstance(rule.get('effects'), list) or not rule.get('effects'):
-            raise ValueError('Rule needs at least one effect')
+        _validate_rule_content(rule.get('conditions'), rule.get('effects'))
         _validate_management_effects(profile_id, rule['effects'], actor_id, enabled=bool(rule.get('enabled', True)))
         normalized.append(rule)
     if not normalized:
@@ -356,11 +354,10 @@ def save_rule(profile_id: int, data: dict[str, Any], user_id: int | None = None)
     name = str(data.get('name') or 'Automation rule').strip() or 'Automation rule'
     conditions = data.get('conditions') or []
     effects = data.get('effects') or []
-    if not isinstance(conditions, list) or not conditions:
-        raise ValueError('Rule needs at least one condition')
-    if not isinstance(effects, list) or not effects:
-        raise ValueError('Rule needs at least one effect')
+    _validate_rule_content(conditions, effects)
     enabled = 1 if data.get('enabled', True) else 0
+    if data.get('id'):
+        _forget_failures(int(data['id']), int(profile_id))
     _validate_management_effects(profile_id, effects, actor_id, enabled=bool(enabled))
     cooldown = max(0, int(data.get('cooldown_minutes') or 0))
     now = utcnow()
@@ -430,42 +427,82 @@ def clear_history(profile_id: int, user_id: int | None = None) -> int:
         return int(cur.rowcount or 0)
 
 
-def _condition_true(t: dict[str, Any], cond: dict[str, Any]) -> bool:
+CONDITION_TYPES = {'completed', 'no_seeds', 'ratio_gte', 'progress_gte', 'progress_lte', 'label_missing', 'label_has', 'status', 'path_contains'}
+EFFECT_TYPES = {'move', 'profile_transfer', 'add_label', 'remove_label', 'set_labels', 'pause', 'stop', 'start', 'resume', 'recheck', 'reannounce', 'remove'}
+
+
+def _validate_rule_content(conditions: Any, effects: Any) -> None:
+    """Reject rules that would match everything, or nothing, because a field was left empty."""
+    if not isinstance(conditions, list) or not conditions:
+        raise ValueError('Rule needs at least one condition')
+    if not isinstance(effects, list) or not effects:
+        raise ValueError('Rule needs at least one effect')
+    for cond in conditions:
+        typ = str(cond.get('type') or '') if isinstance(cond, dict) else ''
+        if typ not in CONDITION_TYPES:
+            raise ValueError(f'Unknown condition: {typ or "empty"}')
+        if typ in {'label_has', 'label_missing'} and not str(cond.get('label') or '').strip():
+            raise ValueError('Enter a label for the label condition')
+        if typ == 'path_contains' and not str(cond.get('text') or '').strip():
+            raise ValueError('Enter a text for the path condition')
+        for key in {'no_seeds': ('seeds', 'minutes'), 'ratio_gte': ('ratio',), 'progress_gte': ('progress',), 'progress_lte': ('progress',)}.get(typ, ()):
+            try:
+                float(cond.get(key) or 0)
+            except (TypeError, ValueError):
+                raise ValueError(f'The value of "{key}" must be a number') from None
+    for eff in effects:
+        typ = str(eff.get('type') or '') if isinstance(eff, dict) else ''
+        if typ not in EFFECT_TYPES:
+            raise ValueError(f'Unknown action: {typ or "empty"}')
+        if typ in {'add_label', 'remove_label'} and not str(eff.get('label') or '').strip():
+            raise ValueError('Enter a label for the label action')
+
+
+def _condition_true(t: dict[str, Any], cond: dict[str, Any]) -> bool | None:
+    """Evaluate one condition. None means that the torrent cannot tell, so the rule must not match."""
     typ = str(cond.get('type') or '')
     if typ == 'completed': return bool(int(t.get('complete') or 0))
-    if typ == 'no_seeds': return int(t.get('seeds') or 0) <= int(cond.get('seeds') or 0)
+    if typ == 'no_seeds':
+        # A torrent that is not running has no peers at all. That says nothing about its seeds.
+        if str(t.get('status') or '') not in {'Downloading', 'Seeding'}: return None
+        return int(t.get('seeds') or 0) <= int(float(cond.get('seeds') or 0))
     if typ == 'ratio_gte': return float(t.get('ratio') or 0) >= float(cond.get('ratio') or 0)
     if typ == 'progress_gte': return float(t.get('progress') or 0) >= float(cond.get('progress') or 0)
     if typ == 'progress_lte': return float(t.get('progress') or 0) <= float(cond.get('progress') or 0)
-    if typ == 'label_missing': return str(cond.get('label') or '').strip() not in _label_names(t.get('label'))
-    if typ == 'label_has': return str(cond.get('label') or '').strip() in _label_names(t.get('label'))
+    label, text = str(cond.get('label') or '').strip(), str(cond.get('text') or '').strip().lower()
+    if typ == 'label_missing': return label not in _label_names(t.get('label')) if label else None
+    if typ == 'label_has': return label in _label_names(t.get('label')) if label else None
     if typ == 'status': return str(t.get('status') or '').lower() == str(cond.get('status') or '').lower()
-    if typ == 'path_contains': return str(cond.get('text') or '').lower() in str(t.get('path') or '').lower()
-    return False
+    if typ == 'path_contains': return text in str(t.get('path') or '').lower() if text else None
+    return None
 
 
-def _conditions_match(conn, rule: dict[str, Any], profile_id: int, t: dict[str, Any]) -> bool:
+def _timed_minutes(cond: dict[str, Any]) -> int:
+    """Minutes for which a condition has to hold, or 0 when it applies at once."""
+    return int(float(cond.get('minutes') or 0)) if cond.get('type') == 'no_seeds' and not cond.get('negate') else 0
+
+
+def _conditions_match(rule: dict[str, Any], t: dict[str, Any], since: dict[str, str | None], changes: dict[str, str | None]) -> bool:
+    """Evaluate all conditions. since holds the start of timed conditions, changes collects what has to be stored."""
     h = str(t.get('hash') or '')
     if not h: return False
-    immediate_ok = True; delayed_ok = True; now = utcnow(); now_ts = _now_ts()
+    matched = True
     for cond in rule.get('conditions') or []:
         raw_ok = _condition_true(t, cond)
-        negated = bool(cond.get('negate'))
-        ok = (not raw_ok) if negated else raw_ok
-        if cond.get('type') == 'no_seeds' and int(cond.get('minutes') or 0) > 0 and not negated:
-            row = conn.execute('SELECT condition_since_at FROM automation_rule_state WHERE rule_id=? AND profile_id=? AND torrent_hash=?', (rule['id'], profile_id, h)).fetchone()
-            since = row.get('condition_since_at') if row else None
-            if raw_ok:
-                if not since:
-                    conn.execute('INSERT INTO automation_rule_state(rule_id,profile_id,torrent_hash,condition_since_at,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(rule_id,profile_id,torrent_hash) DO UPDATE SET condition_since_at=excluded.condition_since_at, updated_at=excluded.updated_at', (rule['id'], profile_id, h, now, now))
-                    since = now
-                delayed_ok = delayed_ok and (_ts(since) + int(cond.get('minutes') or 0) * 60 <= now_ts)
-            else:
-                conn.execute('INSERT INTO automation_rule_state(rule_id,profile_id,torrent_hash,condition_since_at,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(rule_id,profile_id,torrent_hash) DO UPDATE SET condition_since_at=NULL, updated_at=excluded.updated_at', (rule['id'], profile_id, h, None, now))
-                delayed_ok = False
-        else:
-            immediate_ok = immediate_ok and ok
-    return immediate_ok and delayed_ok
+        minutes = _timed_minutes(cond)
+        if minutes <= 0:
+            matched = matched and raw_ok is not None and (not raw_ok if cond.get('negate') else raw_ok)
+            continue
+        started = since.get(h)
+        if not raw_ok:
+            if started:
+                since[h] = changes[h] = None
+            matched = False
+            continue
+        if not started:
+            started = since[h] = changes[h] = utcnow()
+        matched = matched and _ts(started) + minutes * 60 <= _now_ts()
+    return matched
 
 
 def _cooldown_ok(conn, rule: dict[str, Any], profile_id: int) -> bool:
@@ -524,7 +561,6 @@ def _automation_job_specs(profile: dict[str, Any], rule: dict[str, Any], action_
         extra = dict(context_extra or {})
         if execution_id:
             extra['automation_execution_id'] = str(execution_id)
-            extra['automation_execution_scheduled'] = True
         if len(chunks) > 1:
             extra.update({'bulk_label': f'automation-{index}', 'bulk_part': index, 'bulk_parts': len(chunks), 'parent_hash_count': len(hashes)})
         if action_name == 'move':
@@ -543,12 +579,6 @@ def _automation_job_specs(profile: dict[str, Any], rule: dict[str, Any], action_
             'system_managed': bool(system_execution),
         })
     return specs
-
-
-def _enqueue_automation_job(profile: dict[str, Any], rule: dict[str, Any], action_name: str, hashes: list[str], payload: dict[str, Any], torrents_by_hash: dict[str, dict[str, Any]], user_id: int | None = None, context_extra: dict[str, Any] | None = None, system_execution: bool = False, execution_id: str = '') -> list[str]:
-    """Queue one already validated automation effect using the shared durable queue."""
-    # Note: Kept as a compatibility helper; multi-effect rule execution uses _automation_job_specs directly and commits all sibling jobs together.
-    return enqueue_many(_automation_job_specs(profile, rule, action_name, hashes, payload, torrents_by_hash, user_id, context_extra, system_execution, execution_id))
 
 
 def _safe_remote_path(value: str) -> str:
@@ -645,6 +675,23 @@ def _automation_profile_transfer_payload(profile: dict[str, Any], eff: dict[str,
         'label_value': str(eff.get('label_value') or '').strip(),
     }
 
+INTERNAL_LABELS = {SMART_QUEUE_LABEL, SMART_QUEUE_STALLED_LABEL, rtorrent.POST_CHECK_DOWNLOAD_LABEL}
+
+
+def _effect_done(t: dict[str, Any], typ: str, eff: dict[str, Any]) -> bool:
+    """Return True when the torrent already is as the effect wants it.
+
+    Rules run every few seconds. Without this a rule with no cooldown would queue
+    the same job again for as long as its conditions hold.
+    """
+    status = str(t.get('status') or '')
+    if typ == 'stop': return not int(t.get('state') or 0) and status != 'Checking'
+    if typ == 'pause': return bool(t.get('paused'))
+    if typ in {'start', 'resume'}: return status in {'Downloading', 'Seeding'}
+    if typ == 'move': return _safe_remote_path(t.get('path')) == _safe_remote_path(eff.get('path'))
+    return False
+
+
 def _apply_effects_bulk(c: Any, profile: dict[str, Any], torrents: list[dict[str, Any]], effects: list[dict[str, Any]], rule: dict[str, Any], user_id: int | None = None, system_execution: bool = False, execution_id: str = '') -> list[dict[str, Any]]:
     """Translate matching rule effects into durable user or scheduler jobs."""
     # Note: Every effect from one check shares one execution id so cooldown is committed only after the whole rule execution succeeds.
@@ -654,6 +701,11 @@ def _apply_effects_bulk(c: Any, profile: dict[str, Any], torrents: list[dict[str
     applied: list[dict[str, Any]] = []
     pending_specs: list[dict[str, Any]] = []
     if not hashes: return applied
+    # An earlier effect of this rule changes the torrent, so its present state says nothing about the later ones.
+    state_known = True
+
+    def outstanding(typ: str, eff: dict[str, Any]) -> list[str]:
+        return [h for h in hashes if not (state_known and _effect_done(torrents_by_hash[h], typ, eff))]
 
     def plan_jobs(action_name: str, target_hashes: list[str], payload: dict[str, Any], context_extra: dict[str, Any] | None = None, actor_id: int | None = user_id) -> list[int]:
         # Note: Job ids are resolved only after every rule effect has been translated successfully.
@@ -672,61 +724,54 @@ def _apply_effects_bulk(c: Any, profile: dict[str, Any], torrents: list[dict[str
                 'recheck': bool(eff.get('recheck', eff.get('move_data'))),
                 'keep_seeding': bool(eff.get('keep_seeding')),
             }
-            job_ids = plan_jobs('move', hashes, payload, {'effect_type': 'move'}, user_id)
-            applied.append({'type': 'move', 'path': path, 'count': len(hashes), 'target_hashes': hashes, 'move_data': payload['move_data'], 'recheck': payload['recheck'], 'keep_seeding': payload['keep_seeding'], 'job_ids': job_ids})
+            target_hashes = outstanding('move', {'path': path})
+            if not target_hashes:
+                continue
+            state_known = False
+            job_ids = plan_jobs('move', target_hashes, payload, {'effect_type': 'move'}, user_id)
+            applied.append({'type': 'move', 'path': path, 'count': len(target_hashes), 'target_hashes': target_hashes, 'move_data': payload['move_data'], 'recheck': payload['recheck'], 'keep_seeding': payload['keep_seeding'], 'job_ids': job_ids})
         elif typ == 'profile_transfer':
             executor_id = int(user_id or _resolve_user_id(profile))
             selector_id = int(rule.get('created_by_user_id') or executor_id) if system_execution else executor_id
             payload = _automation_profile_transfer_payload(profile, eff, executor_id, system_execution, selector_id)
             job_ids = plan_jobs('profile_transfer', hashes, payload, {'effect_type': 'profile_transfer'}, executor_id)
             applied.append({'type': 'profile_transfer', 'target_profile_id': payload['target_profile_id'], 'target_mode': payload['target_mode'], 'target_path': payload['target_path'], 'count': len(hashes), 'target_hashes': hashes, 'move_data': payload['move_data'], 'move_data_requested': payload['move_data_requested'], 'move_data_downgraded': payload['move_data_downgraded'], 'post_action': payload['post_action'], 'label_mode': payload['label_mode'], 'label': payload['label_value'], 'job_ids': job_ids})
-        elif typ == 'add_label':
-            label = str(eff.get('label') or '').strip()
-            if label:
-                grouped: dict[str, list[str]] = {}
-                for h in hashes:
-                    labels = labels_by_hash.get(h, [])
-                    if label in labels:
-                        continue
-                    new_labels = list(labels) + [label]
-                    value = _label_value(new_labels)
-                    labels_by_hash[h] = _label_names(value)
-                    grouped.setdefault(value, []).append(h)
-                target_hashes = [h for group in grouped.values() for h in group]
-                job_ids: list[int] = []
-                for value, group_hashes in grouped.items():
-                    job_ids.extend(plan_jobs('set_label', group_hashes, {'label': value}, {'effect_type': 'add_label', 'label': label}, user_id))
-                if target_hashes:
-                    applied.append({'type': 'add_label', 'label': label, 'count': len(target_hashes), 'target_hashes': target_hashes, 'job_ids': job_ids})
-        elif typ == 'remove_label':
-            label = str(eff.get('label') or '').strip()
-            if label:
-                grouped: dict[str, list[str]] = {}
-                for h in hashes:
-                    labels = labels_by_hash.get(h, [])
-                    if label not in labels:
-                        continue
-                    value = _label_value([x for x in labels if x != label])
-                    labels_by_hash[h] = _label_names(value)
-                    grouped.setdefault(value, []).append(h)
-                target_hashes = [h for group in grouped.values() for h in group]
-                job_ids: list[int] = []
-                for value, group_hashes in grouped.items():
-                    job_ids.extend(plan_jobs('set_label', group_hashes, {'label': value}, {'effect_type': 'remove_label', 'label': label}, user_id))
-                if target_hashes:
-                    applied.append({'type': 'remove_label', 'label': label, 'count': len(target_hashes), 'target_hashes': target_hashes, 'job_ids': job_ids})
-        elif typ == 'set_labels':
-            value = _label_value(_label_names(eff.get('labels')))
-            target_labels = _label_names(value)
-            target_hashes = [h for h in hashes if labels_by_hash.get(h, []) != target_labels]
-            for h in target_hashes:
-                labels_by_hash[h] = list(target_labels)
+        elif typ in {'add_label', 'remove_label', 'set_labels'}:
+            # The job reads the labels again before it changes them, because Smart Queue may have marked the torrent since.
+            if typ == 'set_labels':
+                value = _label_value(_label_names(eff.get('labels')))
+                names = _label_names(value)
+                change, described = {'replace': names, 'keep': sorted(INTERNAL_LABELS)}, {'labels': value}
+            else:
+                value = str(eff.get('label') or '').strip()
+                names = _label_names(value)
+                change, described = {'add' if typ == 'add_label' else 'remove': names}, {'label': value}
+                if not names:
+                    continue
+            target_hashes = []
+            for h in hashes:
+                labels = labels_by_hash.get(h, [])
+                if typ == 'add_label':
+                    wanted = labels + [name for name in names if name not in labels]
+                elif typ == 'remove_label':
+                    wanted = [name for name in labels if name not in names]
+                else:
+                    # Labels that pyTorrent uses to hold a torrent are not the user's and must survive.
+                    wanted = names + [name for name in labels if name in INTERNAL_LABELS and name not in names]
+                if wanted != labels:
+                    labels_by_hash[h] = wanted
+                    target_hashes.append(h)
             if target_hashes:
-                job_ids = plan_jobs('set_label', target_hashes, {'label': value}, {'effect_type': 'set_labels', 'labels': value}, user_id)
-                applied.append({'type': 'set_labels', 'labels': value, 'count': len(target_hashes), 'target_hashes': target_hashes, 'job_ids': job_ids})
+                job_ids = plan_jobs('edit_labels', target_hashes, change, {'effect_type': typ, **described}, user_id)
+                applied.append({'type': typ, **described, 'count': len(target_hashes), 'target_hashes': target_hashes, 'job_ids': job_ids})
         elif typ in {'pause', 'stop', 'start', 'resume', 'recheck', 'reannounce'}:
-            job_ids = plan_jobs(typ, hashes, {}, {'effect_type': typ}, user_id)
-            applied.append({'type': typ, 'count': len(hashes), 'target_hashes': hashes, 'job_ids': job_ids})
+            target_hashes = outstanding(typ, eff)
+            if not target_hashes:
+                continue
+            if typ != 'reannounce':
+                state_known = False
+            job_ids = plan_jobs(typ, target_hashes, {}, {'effect_type': typ}, user_id)
+            applied.append({'type': typ, 'count': len(target_hashes), 'target_hashes': target_hashes, 'job_ids': job_ids})
         elif typ == 'remove':
             payload = {'remove_data': bool(eff.get('remove_data'))}
             job_ids = plan_jobs('remove', hashes, payload, {'effect_type': 'remove'}, user_id)
@@ -737,18 +782,6 @@ def _apply_effects_bulk(c: Any, profile: dict[str, Any], torrents: list[dict[str
             indexes = [int(value) for value in action.get('job_ids') or []]
             action['job_ids'] = [committed_ids[index] for index in indexes]
     return applied
-
-
-def _record_skipped_rule(profile_id: int, rule: dict[str, Any], hashes: list[str], reason: str, now: str, user_id: int) -> dict[str, Any]:
-    action = {'type': 'skipped', 'error': reason, 'count': len(hashes)}
-    torrent_hash = hashes[0] if len(hashes) == 1 else f'batch:{rule["id"]}:{now}:skipped'
-    torrent_name = '1 torrent' if len(hashes) == 1 else f'{len(hashes)} torrents'
-    with connect() as conn:
-        conn.execute(
-            'INSERT INTO automation_history(user_id,profile_id,rule_id,torrent_hash,torrent_name,rule_name,actions_json,actor_type,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
-            (int(user_id), profile_id, rule['id'], torrent_hash, torrent_name, str(rule.get('name') or ''), json.dumps([action]), 'user', now),
-        )
-    return {'rule_id': rule['id'], 'rule_name': rule.get('name'), 'count': len(hashes), 'actions': [action], 'skipped': True}
 
 
 def _pending_rule_hashes(profile_id: int) -> set[tuple[int, str]]:
@@ -797,23 +830,71 @@ def _automation_execution_jobs(profile_id: int, execution_id: str) -> list[dict[
     return matched
 
 
-def _seal_automation_execution(profile_id: int, execution_id: str) -> None:
-    """Mark one fully queued automation execution as eligible for terminal-state commit."""
-    # Note: Jobs may finish very quickly; sealing persisted payloads and re-evaluating immediately closes the enqueue/worker race without granting cooldown to partial executions.
-    jobs = _automation_execution_jobs(profile_id, execution_id)
-    if not jobs:
-        return
-    with connect() as conn:
-        for job in jobs:
-            payload = dict(job.get('payload') or {})
-            ctx = dict(payload.get('job_context') or {})
-            ctx['automation_execution_scheduled'] = True
-            payload['job_context'] = ctx
-            conn.execute('UPDATE jobs SET payload_json=?, updated_at=? WHERE id=?', (json.dumps(payload), utcnow(), job['id']))
-    refreshed = _automation_execution_jobs(profile_id, execution_id)
-    if refreshed:
-        first = refreshed[0]
-        _commit_automation_terminal_state({'profile_id': int(profile_id)}, first.get('payload') or {}, True)
+# Repeating these changes nothing that could be read back, so they run once until the torrent stops matching.
+ONE_SHOT_EFFECTS = {'recheck', 'reannounce'}
+FAILURE_DELAYS = (60, 300, 1800, 7200, 21600)
+_failures: dict[tuple[int, int, str], tuple[int, float]] = {}
+_failures_lock = threading.Lock()
+
+
+def _remember_failure(rule_id: int, profile_id: int, hashes: set[str] | list[str]) -> None:
+    """Delay the next automatic attempt, so a rule that cannot work does not fill the queue."""
+    now = _now_ts()
+    with _failures_lock:
+        for h in hashes:
+            count = _failures.get((rule_id, profile_id, h), (0, 0.0))[0] + 1
+            _failures[(rule_id, profile_id, h)] = (count, now + FAILURE_DELAYS[min(count, len(FAILURE_DELAYS)) - 1])
+
+
+def _forget_failures(rule_id: int, profile_id: int, hashes: set[str] | list[str] | None = None) -> None:
+    with _failures_lock:
+        for key in [key for key in _failures if key[:2] == (rule_id, profile_id) and (hashes is None or key[2] in hashes)]:
+            _failures.pop(key, None)
+
+
+def _failure_waiting(rule_id: int, profile_id: int, h: str) -> bool:
+    with _failures_lock:
+        return _failures.get((rule_id, profile_id, h), (0, 0.0))[1] > _now_ts()
+
+
+def _select_matching(conn, rule: dict[str, Any], profile_id: int, torrents: list[dict[str, Any]], pending: set[tuple[int, str]], force: bool) -> list[dict[str, Any]]:
+    """Return the torrents to which one rule has to be applied now."""
+    rule_id = int(rule['id'])
+    # Progress and completion drop to zero while data is checked, so only a rule about the status may look at it.
+    during_check = any(str(cond.get('type') or '') == 'status' for cond in rule.get('conditions') or [])
+    once = not int(rule.get('cooldown_minutes') or 0) and any(str(eff.get('type') or '') in ONE_SHOT_EFFECTS for eff in rule.get('effects') or [])
+    applied = {
+        str(row['torrent_hash']) for row in conn.execute(
+            "SELECT torrent_hash FROM automation_rule_state WHERE rule_id=? AND profile_id=? AND last_applied_at IS NOT NULL AND torrent_hash!='__rule__'", (rule_id, profile_id)
+        ).fetchall()
+    } if once else set()
+    timed = any(_timed_minutes(cond) > 0 for cond in rule.get('conditions') or [])
+    since: dict[str, str | None] = {
+        str(row['torrent_hash']): row['condition_since_at'] for row in conn.execute(
+            'SELECT torrent_hash, condition_since_at FROM automation_rule_state WHERE rule_id=? AND profile_id=? AND condition_since_at IS NOT NULL', (rule_id, profile_id)
+        ).fetchall()
+    } if timed else {}
+    since_changes: dict[str, str | None] = {}
+    matched, ended = [], []
+    for t in torrents:
+        h = str(t.get('hash') or '')
+        if not h or (int(t.get('hashing') or 0) and not during_check):
+            continue
+        if not _conditions_match(rule, t, since, since_changes):
+            if h in applied:
+                ended.append(h)
+            continue
+        if (rule_id, h) in pending or (not force and (h in applied or _failure_waiting(rule_id, profile_id, h))):
+            continue
+        matched.append(t)
+    if since_changes:
+        now = utcnow()
+        conn.executemany(
+            'INSERT INTO automation_rule_state(rule_id,profile_id,torrent_hash,condition_since_at,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(rule_id,profile_id,torrent_hash) DO UPDATE SET condition_since_at=excluded.condition_since_at, updated_at=excluded.updated_at',
+            [(rule_id, profile_id, h, value, now) for h, value in since_changes.items()],
+        )
+    conn.executemany('UPDATE automation_rule_state SET last_applied_at=NULL, updated_at=? WHERE rule_id=? AND profile_id=? AND torrent_hash=?', [(utcnow(), rule_id, profile_id, h) for h in ended])
+    return matched
 
 
 def _commit_automation_terminal_state(job: dict, payload: dict, succeeded: bool) -> None:
@@ -833,9 +914,7 @@ def _commit_automation_terminal_state(job: dict, payload: dict, succeeded: bool)
         execution_jobs = _automation_execution_jobs(profile_id, execution_id)
         if not execution_jobs:
             return
-        # Note: A worker terminal callback cannot finalize an execution until the producer confirms that all sibling jobs were queued.
-        if any((item.get('payload') or {}).get('job_context', {}).get('automation_execution_scheduled') is not True for item in execution_jobs):
-            return
+        # Note: All jobs of one execution are inserted in one transaction, so none of them can be missing here.
         statuses = {str(item.get('status') or '') for item in execution_jobs}
         if statuses & {'pending', 'running'}:
             return
@@ -862,7 +941,9 @@ def _commit_automation_terminal_state(job: dict, payload: dict, succeeded: bool)
                     (rule_id, profile_id, h, now, now, now),
                 )
             _mark_rule_cooldown(conn, rule, profile_id, now)
+            _forget_failures(rule_id, profile_id, hashes)
             return
+        _remember_failure(rule_id, profile_id, hashes)
         conn.execute("DELETE FROM automation_rule_state WHERE rule_id=? AND profile_id=? AND torrent_hash='__rule__'", (rule_id, profile_id))
         for h in hashes:
             conn.execute(
@@ -900,7 +981,7 @@ def check(profile: dict | None = None, user_id: int | None = None, force: bool =
         rules = _list_enabled_rules_for_profile(profile_id, rule_id=rule_id, force=force)
         if not rules:
             return {'ok': True, 'checked': 0, 'applied': [], 'batches': [], 'rules': 0}
-        torrents = rtorrent.list_torrents(profile)
+        torrents = rtorrent.list_torrents(profile) if force else torrent_cache.current(profile)
         applied = []
         batches = []
         now = utcnow()
@@ -910,7 +991,7 @@ def check(profile: dict | None = None, user_id: int | None = None, force: bool =
             for rule in rules:
                 if not force and not _cooldown_ok(conn, rule, profile_id):
                     continue
-                matched = [t for t in torrents if _conditions_match(conn, rule, profile_id, t) and (int(rule['id']), str(t.get('hash') or '')) not in pending_hashes]
+                matched = _select_matching(conn, rule, profile_id, torrents, pending_hashes, force)
                 if not matched:
                     continue
                 hashes = [str(t.get('hash') or '') for t in matched if str(t.get('hash') or '')]
@@ -924,8 +1005,8 @@ def check(profile: dict | None = None, user_id: int | None = None, force: bool =
                 # Note: One id binds all jobs from this rule evaluation into a single success/failure boundary.
                 execution_id = uuid.uuid4().hex
                 actions = _apply_effects_bulk(None, profile, matched, rule.get('effects') or [], rule, executor_id, system_execution, execution_id)
-                _seal_automation_execution(profile_id, execution_id)
             except Exception as exc:
+                _remember_failure(int(rule['id']), profile_id, hashes)
                 actions = [{'error': str(exc), 'count': len(hashes), 'target_hashes': hashes}]
             changed_hashes = sorted({h for a in actions for h in (a.get('target_hashes') or [])})
             if not actions or not changed_hashes:

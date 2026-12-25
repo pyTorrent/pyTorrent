@@ -1,6 +1,11 @@
 from __future__ import annotations
 from .client import *
 
+# rTorrent cannot report its schedules, so pyTorrent keeps the interval it has set in a value of its own.
+SESSION_SAVE_KEY = "pytorrent.session_save"
+_DEFAULT_SESSION_SAVE = 1200
+_MIN_SESSION_SAVE = 300
+
 RTORRENT_CONFIG_FIELDS = [
     {
         "group": "Directories",
@@ -110,6 +115,22 @@ RTORRENT_CONFIG_FIELDS = [
         "placeholder": "16M",
         "description": "Maximum XML-RPC payload size accepted by rTorrent.",
         "recommendation": "Keep enough headroom for large UI responses; avoid very high values on public endpoints.",
+    },
+    {
+        "group": "Network",
+        "key": "network.send_buffer.size",
+        "label": "Send buffer per connection (bytes)",
+        "type": "number",
+        "description": "Fixed size of the kernel send buffer of every connection; 0 lets the kernel size it automatically.",
+        "recommendation": "Keep 0 on Linux. A fixed value is limited by net.core.wmem_max and switches the automatic size off.",
+    },
+    {
+        "group": "Network",
+        "key": "network.receive_buffer.size",
+        "label": "Receive buffer per connection (bytes)",
+        "type": "number",
+        "description": "Fixed size of the kernel receive buffer of every connection; 0 lets the kernel size it automatically.",
+        "recommendation": "Keep 0 on Linux. A fixed value is limited by net.core.rmem_max and switches the automatic size off.",
     },
     {
         "group": "Peers",
@@ -349,6 +370,14 @@ RTORRENT_CONFIG_FIELDS = [
     },
     {
         "group": "System",
+        "key": SESSION_SAVE_KEY,
+        "label": "Session save interval (seconds)",
+        "type": "number",
+        "description": "How often rTorrent saves the state of all torrents. It answers nothing meanwhile, which takes minutes with thousands of torrents on a slow disk. 0 means that pyTorrent has not changed the interval.",
+        "recommendation": "3600 or more for large collections. A torrent that is added, started or stopped is saved at once anyway. Save the setting with 'apply after start', because rTorrent forgets it when it restarts.",
+    },
+    {
+        "group": "System",
         "key": "system.umask",
         "label": "File umask",
         "type": "text",
@@ -386,12 +415,65 @@ RTORRENT_CONFIG_FIELDS = [
 ]
 
 
+# Newer versions renamed some commands. The first name rTorrent knows is used for reading and writing.
+CONFIG_ALIASES = {
+    "network.port_range": ("network.listen.port.range",),
+    "network.port_random": ("network.listen.port.random",),
+    "network.http.max_open": ("network.http.max_total_connections",),
+    "protocol.encryption.set": ("protocol.encryption",),
+}
+_SIZE_UNITS = {"k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}
+
+
 def _normalize_config_value(meta: dict, value):
+    text = str(value if value is not None else "").strip()
     if meta.get("type") == "bool":
-        return "1" if str(value).lower() in {"1", "true", "yes", "on"} or value is True else "0"
+        return "1" if text.lower() in {"1", "true", "yes", "on"} else "0"
     if meta.get("type") == "number":
-        return str(int(value or 0))
-    return str(value or "").strip()
+        if text and text[-1].lower() in _SIZE_UNITS and text[:-1].strip().isdigit():
+            return str(int(text[:-1]) * _SIZE_UNITS[text[-1].lower()])
+        try:
+            return str(int(text or 0))
+        except ValueError:
+            raise ValueError(f"{meta.get('label') or meta.get('key')} must be a whole number") from None
+    if any(ord(ch) < 32 for ch in text):
+        # A line break would start a new command in the generated configuration file.
+        raise ValueError(f"{meta.get('label') or meta.get('key')} contains characters that are not allowed")
+    return text
+
+
+def _getter_names(key: str) -> tuple[str, ...]:
+    # A ".set" command must never be used for reading: without arguments it resets the value.
+    names = (key, *CONFIG_ALIASES.get(key, ()))
+    return tuple(name for name in names if not name.endswith(".set"))
+
+
+def _read_config_values(c, metas: list[dict]) -> dict[str, dict]:
+    """Read many settings in one round trip. Each result has ``value`` or ``error``, and the ``name`` rTorrent knows."""
+    calls = []
+    for meta in metas:
+        if meta["key"] == "dht.mode":
+            calls.append((meta, "dht.mode", ("dht.statistics", "")))
+        elif meta["key"] == "system.umask":
+            calls.append((meta, "system.umask", ("execute.capture", "", "sh", "-c", "umask")))
+        else:
+            calls.extend((meta, name, (name,)) for name in _getter_names(meta["key"]))
+    output: dict[str, dict] = {}
+    for (meta, name, _call), value in zip(calls, c.multicall([call for _meta, _name, call in calls])):
+        if "value" in output.get(meta["key"], {}):
+            continue
+        if isinstance(value, Fault) and name == SESSION_SAVE_KEY:
+            value = 0
+        if isinstance(value, Fault):
+            output.setdefault(meta["key"], {"error": "This rTorrent version does not report the value"})
+            continue
+        if meta["key"] == "dht.mode":
+            value = value.get("dht") if isinstance(value, dict) else ""
+        try:
+            output[meta["key"]] = {"value": _normalize_config_value(meta, value), "name": name}
+        except ValueError as exc:
+            output[meta["key"]] = {"error": str(exc)}
+    return output
 
 
 def saved_config_overrides(profile_id: int, user_id: int | None = None) -> dict[str, dict]:
@@ -406,19 +488,16 @@ def saved_config_overrides(profile_id: int, user_id: int | None = None) -> dict[
 def get_config(profile: dict) -> dict:
     c = client_for(profile)
     saved = saved_config_overrides(int(profile["id"]))
+    current = _read_config_values(c, RTORRENT_CONFIG_FIELDS)
     fields = []
     for meta in RTORRENT_CONFIG_FIELDS:
         item = dict(meta)
         saved_item = saved.get(meta["key"])
-        try:
-            item["value"] = _normalize_config_value(meta, c.call(meta["key"]))
-            item["current_value"] = item["value"]
-            item["ok"] = True
-        except Exception as exc:
-            item["value"] = ""
-            item["current_value"] = ""
-            item["ok"] = False
-            item["error"] = str(exc)
+        read = current.get(meta["key"]) or {}
+        item["value"] = item["current_value"] = read.get("value", "")
+        item["ok"] = "value" in read
+        if not item["ok"]:
+            item["error"] = read.get("error") or "This rTorrent version does not report the value"
         if saved_item:
             saved_value = _normalize_config_value(meta, saved_item.get("value"))
             baseline_raw = saved_item.get("baseline_value")
@@ -438,46 +517,41 @@ def get_config(profile: dict) -> dict:
 
 def default_download_path(profile: dict) -> str:
     """Return rTorrent default download directory for the active profile."""
-    c = client_for(profile)
-    errors = []
-    for method in ("directory.default", "system.cwd"):
-        try:
-            value = str(c.call(method) or "").strip()
-            if value:
-                return value
-        except Exception as exc:
-            errors.append(f"{method}: {exc}")
-    raise RuntimeError("Cannot read rTorrent default download directory: " + "; ".join(errors))
-
-def _rtorrent_set_method(key: str, meta: dict) -> str:
-    # Note: Most runtime values use the conventional <method>.set setter.
-    # Some rTorrent commands, such as protocol.encryption.set, are already
-    # setter commands and must not receive another .set suffix.
-    return str(meta.get("set_method") or (key if key.endswith(".set") else f"{key}.set"))
+    values = client_for(profile).multicall([("directory.default",), ("system.cwd",)])
+    for value in values:
+        if not isinstance(value, Fault) and str(value or "").strip():
+            return str(value).strip()
+    raise RuntimeError("rTorrent does not report its default download directory")
 
 
-def _rtorrent_config_line_key(key: str, meta: dict) -> str:
-    # Note: Generated snippets must match rTorrent config syntax and avoid
-    # producing invalid protocol.encryption.set.set lines.
-    return str(meta.get("config_key") or _rtorrent_set_method(key, meta))
+def _set_method(key: str, name: str = "") -> str:
+    """Return the setter of a setting, using the name that the connected rTorrent knows."""
+    return key if key.endswith(".set") else f"{name or key}.set"
 
 
-def generate_config_text(values: dict) -> str:
+def generate_config_text(values: dict, profile: dict | None = None) -> str:
     known = {f["key"]: f for f in RTORRENT_CONFIG_FIELDS}
+    metas = [known[key] for key in values or {} if key in known and not known[key].get("readonly")]
+    names: dict[str, dict] = {}
+    if profile:
+        try:
+            names = _read_config_values(client_for(profile), metas)
+        except RtorrentUnavailableError:
+            # The text can be generated without rTorrent, only with the names of older versions.
+            pass
     lines = []
-    for key, value in (values or {}).items():
-        meta = known.get(key)
-        if not meta or meta.get("readonly"):
+    for meta in metas:
+        key = meta["key"]
+        normalized = _normalize_config_value(meta, values[key])
+        if key == SESSION_SAVE_KEY:
+            # Every version accepts "schedule" in the configuration file, only some know "schedule2".
+            seconds = _session_save_seconds(normalized)
+            lines.append(f"schedule = session_save,{seconds},{seconds},((session.save))")
             continue
-        normalized = _normalize_config_value(meta, value)
         if meta.get("type") == "text" and any(ch.isspace() for ch in normalized):
             normalized = '"' + normalized.replace('\\', '\\\\').replace('"', '\\"') + '"'
-        lines.append(f"{_rtorrent_config_line_key(key, meta)} = {normalized}")
+        lines.append(f"{_set_method(key, (names.get(key) or {}).get('name', ''))} = {normalized}")
     return "\n".join(lines) + ("\n" if lines else "")
-
-
-def _read_rtorrent_config_value(client, key: str, meta: dict) -> str:
-    return _normalize_config_value(meta, client.call(key))
 
 
 def store_config_overrides(profile: dict, values: dict, apply_on_start: bool, baseline_values: dict | None = None, clear_keys: list[str] | None = None) -> list[str]:
@@ -533,13 +607,32 @@ def store_config_overrides(profile: dict, values: dict, apply_on_start: bool, ba
     return stored
 
 
-def _apply_rtorrent_config_value(client, key: str, meta: dict, normalized_value: str) -> None:
-    rpc_value = int(normalized_value) if meta.get("type") in {"bool", "number"} else normalized_value
-    method = _rtorrent_set_method(key, meta)
-    try:
-        client.call(method, "", rpc_value)
-    except Exception:
-        client.call(method, rpc_value)
+def _session_save_seconds(value) -> int:
+    """0 goes back to the interval that rTorrent has by default."""
+    return int(value or 0) or _DEFAULT_SESSION_SAVE
+
+
+def _set_session_save(c, value: str):
+    """Replace the schedule that saves the session. Returns a Fault when rTorrent refuses it."""
+    seconds = str(_session_save_seconds(value))
+    # Creating the value fails when it exists already, which is fine.
+    _created, stored = c.multicall([("method.insert", "", SESSION_SAVE_KEY, "value", 0), (f"{SESSION_SAVE_KEY}.set", "", int(value))])
+    if isinstance(stored, Fault):
+        return stored
+    answer = None
+    for name in ("schedule2", "schedule"):
+        answer = c.multicall([(name, "", "session_save", seconds, seconds, "session.save=")])[0]
+        if not isinstance(answer, Fault):
+            return answer
+    c.multicall([(f"{SESSION_SAVE_KEY}.set", "", 0)])
+    return answer
+
+
+def _set_call(meta: dict, value: str, name: str = "") -> tuple:
+    method = _set_method(meta["key"], name)
+    if meta["key"] == "protocol.encryption.set":
+        return (method, "", *[flag.strip() for flag in value.split(",") if flag.strip()])
+    return (method, "", int(value) if meta.get("type") in {"bool", "number"} else value)
 
 
 def set_config(profile: dict, values: dict, apply_now: bool = True, apply_on_start: bool = False, clear_keys: list[str] | None = None) -> dict:
@@ -555,45 +648,44 @@ def set_config(profile: dict, values: dict, apply_now: bool = True, apply_on_sta
         if not meta or meta.get("readonly"):
             continue
         normalized_values[key] = _normalize_config_value(meta, raw_value)
+        if key == SESSION_SAVE_KEY and int(normalized_values[key]) and not _MIN_SESSION_SAVE <= int(normalized_values[key]) <= 604800:
+            raise ValueError(f"Session save interval must be 0 or between {_MIN_SESSION_SAVE} and 604800 seconds")
 
+    metas = [known[key] for key in normalized_values]
+    c = client_for(profile)
     if not apply_now:
-        # Preserve the reference-value behavior of the original save path when
-        # rTorrent is reachable, but do not make a database-only save depend on
-        # the daemon being online.
-        baseline_values = {}
+        # Saving only to the database works without rTorrent, just without reference values.
         try:
-            c = client_for(profile)
-            for key in normalized_values:
-                meta = known[key]
-                try:
-                    baseline_values[key] = _read_rtorrent_config_value(c, key, meta)
-                except Exception:
-                    pass
-        except Exception:
-            pass
+            current = _read_config_values(c, metas)
+        except RtorrentUnavailableError:
+            current = {}
+        baseline_values = {key: item["value"] for key, item in current.items() if "value" in item}
         stored = store_config_overrides(profile, normalized_values, apply_on_start, baseline_values, clear_keys)
         return {"ok": True, "updated": [], "stored": stored, "errors": []}
 
-    c = client_for(profile)
-    baseline_values = {}
-    for key in normalized_values:
-        meta = known[key]
-        try:
-            baseline_values[key] = _read_rtorrent_config_value(c, key, meta)
-        except Exception:
-            # Preserve historical behavior: a setter may still work even when a
-            # getter is unavailable on a particular rTorrent build.
-            pass
-
+    current = _read_config_values(c, metas)
+    baseline_values = {key: item["value"] for key, item in current.items() if "value" in item}
+    names = {key: item["name"] for key, item in current.items() if "name" in item}
     successful_values = {}
-    for key, value in normalized_values.items():
-        meta = known[key]
-        try:
-            _apply_rtorrent_config_value(c, key, meta, value)
+    direct = {key: value for key, value in normalized_values.items() if key != SESSION_SAVE_KEY}
+    answers = c.multicall([_set_call(known[key], value, names.get(key, "")) for key, value in direct.items()]) if direct else []
+    results = list(zip(direct.items(), answers))
+    if SESSION_SAVE_KEY in normalized_values:
+        results.append(((SESSION_SAVE_KEY, normalized_values[SESSION_SAVE_KEY]), _set_session_save(c, normalized_values[SESSION_SAVE_KEY])))
+    for (key, value), answer in results:
+        if isinstance(answer, Fault):
+            errors.append({"key": key, "error": answer.faultString})
+        else:
             successful_values[key] = value
             updated.append(key)
-        except Exception as exc:
-            errors.append({"key": key, "error": str(exc)})
+
+    # rTorrent 0.16 confirms some changes without making them, for example the limit of HTTP connections.
+    numbers = [known[key] for key in updated if known[key].get("type") == "number" and baseline_values.get(key, "") != successful_values[key]]
+    for key, item in _read_config_values(c, numbers).items() if numbers else ():
+        if key in baseline_values and item.get("value") == baseline_values[key]:
+            errors.append({"key": key, "error": f"This rTorrent version does not change this setting at runtime; the value stays {item['value']}"})
+            updated.remove(key)
+            successful_values.pop(key)
 
     try:
         # Persist only values that rTorrent actually accepted. Failed runtime
@@ -607,7 +699,10 @@ def set_config(profile: dict, values: dict, apply_now: bool = True, apply_on_sta
             if key not in baseline_values:
                 continue
             try:
-                _apply_rtorrent_config_value(c, key, known[key], baseline_values[key])
+                if key == SESSION_SAVE_KEY:
+                    _set_session_save(c, baseline_values[key])
+                    continue
+                c.call(*_set_call(known[key], baseline_values[key], names.get(key, "")))
             except Exception:
                 pass
         raise

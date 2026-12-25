@@ -1,4 +1,5 @@
 from __future__ import annotations
+import re
 from ._shared import *
 
 def _active_profile_or_400():
@@ -6,6 +7,29 @@ def _active_profile_or_400():
     if not profile:
         return None
     return profile
+
+
+def _number(data: dict, key: str, default: int = 0, minimum: int = 0) -> int:
+    value = data.get(key)
+    try:
+        return max(minimum, int(default if value in (None, "") else value))
+    except (TypeError, ValueError):
+        raise ValueError(f"{key} must be a whole number") from None
+
+
+def _feed_values(data: dict) -> tuple:
+    url = str(data.get("url") or "").strip()
+    if not url.lower().startswith(("http://", "https://")):
+        raise ValueError("The feed address must start with http:// or https://")
+    return str(data.get("name") or "RSS"), url, 1 if data.get("enabled", True) else 0, _number(data, "interval_minutes", 30, 5)
+
+
+def _check_patterns(data: dict) -> None:
+    for key in ("pattern", "exclude_pattern"):
+        try:
+            re.compile(str(data.get(key) or ""))
+        except re.error as exc:
+            raise ValueError(f"{key} is not a valid regular expression: {exc}") from None
 
 
 @bp.get("/rss")
@@ -30,16 +54,20 @@ def rss_feed_save():
     now = utcnow()
     feed_id = data.get("id")
     pid = int(profile["id"])
+    try:
+        values = _feed_values(data)
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
     with connect() as conn:
         if feed_id:
             conn.execute(
                 "UPDATE rss_feeds SET name=?,url=?,enabled=?,interval_minutes=?,updated_at=? WHERE id=? AND profile_id=?",
-                (data.get("name") or "RSS", data.get("url") or "", 1 if data.get("enabled", True) else 0, int(data.get("interval_minutes") or 30), now, feed_id, pid),
+                (*values, now, feed_id, pid),
             )
         else:
             conn.execute(
                 "INSERT INTO rss_feeds(profile_id,name,url,enabled,interval_minutes,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
-                (pid, data.get("name") or "RSS", data.get("url") or "", 1 if data.get("enabled", True) else 0, int(data.get("interval_minutes") or 30), now, now),
+                (pid, *values, now, now),
             )
     return rss_list()
 
@@ -64,16 +92,22 @@ def rss_rule_save():
     now = utcnow()
     rule_id = data.get("id")
     pid = int(profile["id"])
+    try:
+        _check_patterns(data)
+        min_size, max_size = _number(data, "min_size_mb"), _number(data, "max_size_mb")
+        season, episode = _number(data, "season") or None, _number(data, "episode") or None
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
     values = (
         data.get("name") or "Rule",
         data.get("pattern") or ".*",
         data.get("exclude_pattern") or "",
-        int(data.get("min_size_mb") or 0),
-        int(data.get("max_size_mb") or 0),
+        min_size,
+        max_size,
         data.get("category") or "",
         data.get("quality") or "",
-        data.get("season") or None,
-        data.get("episode") or None,
+        season,
+        episode,
         data.get("save_path") or active_default_download_path(profile),
         data.get("label") or "",
         1 if data.get("start", True) else 0,

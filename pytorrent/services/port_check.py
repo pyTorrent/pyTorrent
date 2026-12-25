@@ -13,6 +13,8 @@ from . import preferences, rtorrent
 PORT_CHECK_CACHE_SECONDS = 6 * 60 * 60
 PORT_CHECK_FAILURE_CACHE_SECONDS = 5 * 60
 MAX_PORT_CHECK_CANDIDATES = 256
+# These checkers ask about one port at a time, so a wide range would take many minutes.
+MAX_SINGLE_PORT_CHECKS = 5
 
 
 def _app_setting_get(key: str) -> str | None:
@@ -126,10 +128,9 @@ def _parse_port_candidates(value: str, limit: int = MAX_PORT_CHECK_CANDIDATES) -
 
 
 def _incoming_ports(profile: dict) -> dict:
-    try:
-        raw_value = str(rtorrent.client_for(profile).call("network.port_range") or "")
-    except Exception:
-        raw_value = ""
+    names = ("network.port_range", "network.listen.port.range")
+    values = rtorrent.client_for(profile).multicall([(name,) for name in names])
+    raw_value = next((str(value) for value in values if not isinstance(value, rtorrent.Fault) and value), "")
     ports, truncated = _parse_port_candidates(raw_value)
     return {"ports": ports, "raw": raw_value, "truncated": truncated}
 
@@ -265,7 +266,7 @@ def _external_port_check(public_ip: str, ports: list[int]) -> tuple[dict | None,
         errors.append(f"PortChecker.io failed: {exc}")
 
     try:
-        result = _check_ports(public_ip, ports, _yougetsignal_check)
+        result = _check_ports(public_ip, ports[:MAX_SINGLE_PORT_CHECKS], _yougetsignal_check)
         if result.get("status") in {"open", "closed"}:
             return result, errors
         errors.append("YouGetSignal returned an inconclusive response")
@@ -283,10 +284,13 @@ def port_check_status(profile: dict | None = None, force: bool = False, user_id:
     if not profile:
         return {"status": "unknown", "enabled": enabled, "error": "No profile"}
 
-    port_info = _incoming_ports(profile)
+    try:
+        port_info = _incoming_ports(profile)
+    except rtorrent.RtorrentUnavailableError as exc:
+        return {"status": "unknown", "enabled": enabled, "error": rtorrent.rtorrent_error_message(exc)}
     ports = port_info["ports"]
     if not ports:
-        return {"status": "unknown", "enabled": enabled, "error": "Cannot read rTorrent network.port_range"}
+        return {"status": "unknown", "enabled": enabled, "error": "Cannot read the rTorrent port range"}
 
     ports_key = ",".join(str(port) for port in ports)
     cache_key = f"port_check:{profile['id']}:{ports_key}:{int(bool(port_info['truncated']))}"
@@ -333,7 +337,7 @@ def port_check_status(profile: dict | None = None, force: bool = False, user_id:
             if external_errors:
                 result["checker_errors"] = external_errors
                 result["error"] = "External port check unavailable: " + "; ".join(external_errors)
-            fallback_result = _check_ports(public_ip, ports, _local_port_fallback)
+            fallback_result = _check_ports(public_ip, ports[:MAX_SINGLE_PORT_CHECKS], _local_port_fallback)
             fallback_error = str(fallback_result.pop("error", "") or "").strip()
             result.update(fallback_result)
             if fallback_error:

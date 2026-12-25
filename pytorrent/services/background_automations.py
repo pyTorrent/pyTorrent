@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import threading
 import time
@@ -7,6 +8,8 @@ from typing import Any
 from ..db import connect, default_user_id
 from . import automation_rules, operation_logs, poller_control, rtorrent
 from .websocket import emit_profile_event
+
+LOGGER = logging.getLogger(__name__)
 
 _started = False
 _start_lock = threading.Lock()
@@ -117,6 +120,13 @@ def _run_profile(socketio, profile: dict[str, Any]) -> None:
         lock.release()
 
 
+def _run_safely(socketio, profile: dict[str, Any]) -> None:
+    try:
+        _run_profile(socketio, profile)
+    except Exception:
+        LOGGER.exception("Automation pass of profile %s failed", profile.get("id"))
+
+
 def start_scheduler(socketio) -> None:
     """Start browser-independent automation checks once per application process."""
     global _started
@@ -130,7 +140,12 @@ def start_scheduler(socketio) -> None:
         while True:
             started = time.monotonic()
             next_sleep = _configured_interval()
-            for profile in _profiles():
+            try:
+                profiles = _profiles()
+            except Exception:
+                LOGGER.exception("Automation scheduler could not read the profiles")
+                profiles = []
+            for profile in profiles:
                 profile_id = int(profile.get("id") or 0)
                 if not profile_id:
                     continue
@@ -140,7 +155,8 @@ def start_scheduler(socketio) -> None:
                     next_sleep = min(next_sleep, max(1.0, interval - elapsed))
                     continue
                 last_run[profile_id] = started
-                _run_profile(socketio, profile)
+                # Separate threads, so an rTorrent that does not answer cannot delay the rules of the others.
+                threading.Thread(target=_run_safely, args=(socketio, profile), name=f"pytorrent-automation-{profile_id}", daemon=True).start()
                 next_sleep = min(next_sleep, interval)
             socketio.sleep(max(1.0, next_sleep))
 

@@ -154,8 +154,8 @@ def _guard_profile_jobs(conn: sqlite3.Connection, profile_id: int) -> dict[str, 
         if int(row.get("profile_id") or 0) == pid:
             continue
         cur = conn.execute(
-            "UPDATE jobs SET status='cancelled', error=?, finished_at=COALESCE(finished_at,CURRENT_TIMESTAMP), updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending'",
-            ("Cancelled because the target profile was deleted", row["id"]),
+            "UPDATE jobs SET status='cancelled', error=?, finished_at=COALESCE(finished_at,?), updated_at=? WHERE id=? AND status='pending'",
+            ("Cancelled because the target profile was deleted", utcnow(), utcnow(), row["id"]),
         )
         cancelled += max(0, int(cur.rowcount or 0))
     return {"running": 0, "cancelled_cross_profile_pending": cancelled}
@@ -209,6 +209,7 @@ def _delete_profile_app_settings(conn: sqlite3.Connection, profile_id: int) -> i
         f"poller.settings.{pid}",
         f"download_planner.history.{pid}",
         f"download_planner.override_until.{pid}",
+        f"download_planner.applied_limits.{pid}",
         f"backup:auto:profile:{pid}",
     )
     deleted = 0
@@ -328,7 +329,7 @@ def purge_profile(conn: sqlite3.Connection, profile_id: int) -> dict[str, object
                 conn.execute("UPDATE rtorrent_profiles SET is_default=0 WHERE user_id=?", (int(row["user_id"]),))
                 conn.execute("UPDATE rtorrent_profiles SET is_default=1 WHERE id=?", (int(replacement["id"]),))
 
-        now = conn.execute("SELECT CURRENT_TIMESTAMP AS value").fetchone()["value"]
+        now = utcnow()
         for uid, fallback_id in fallbacks.items():
             conn.execute(
                 "UPDATE user_preferences SET active_rtorrent_id=?, updated_at=? WHERE user_id=? AND active_rtorrent_id=?",

@@ -3,7 +3,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from ..db import connect, utcnow, default_user_id
-from . import auth
+from . import alerts, auth
 
 _socketio = None
 
@@ -35,6 +35,9 @@ DEFAULT_CATEGORY_SETTINGS = {
 VALID_LOG_CATEGORIES = {"job", "operation"}
 MAX_DETAIL_TEXT = 4000
 MAX_DETAIL_ITEMS = 200
+# A log page shows 200 rows, so a bulk action sends no more than that to the browsers.
+MAX_LIVE_ROWS = 200
+MAX_ERROR_ROWS = 50
 
 
 def _user_id(user_id: int | None = None) -> int:
@@ -327,40 +330,57 @@ def save_settings(profile_id: int, data: dict, user_id: int | None = None) -> di
     return get_settings(profile_id, user_id)
 
 
-def record(profile_id: int | None, event_type: str, message: str, *, severity: str = "info", source: str = "system", torrent_hash: str | None = None, torrent_name: str | None = None, action: str | None = None, details: dict | None = None, user_id: int | None = None, actor_type: str = "user") -> int:
-    """Insert one operation log row and lazily run retention for its category when due."""
+def _entry(profile_id: int | None, event_type: str, message: str, *, severity: str = "info", source: str = "system", torrent_hash: str | None = None, torrent_name: str | None = None, action: str | None = None, details: dict | None = None, user_id: int | None = None, actor_type: str = "user") -> tuple:
+    """Return one log row in the column order of the INSERT statement."""
     # Note: actor_type separates scheduler/system execution from the fallback user id required by legacy database rows.
-    now = utcnow()
-    user_id = _user_id(user_id)
-    actor_type = "system" if str(actor_type or "").lower() == "system" else "user"
-    event_type_s = str(event_type)
-    source_s = str(source or "system")
+    return (
+        _user_id(user_id), int(profile_id or 0) or None, str(event_type), str(severity or "info"), str(source or "system"),
+        torrent_hash, torrent_name, action, str(message), _details(details),
+        "system" if str(actor_type or "").lower() == "system" else "user", utcnow(),
+    )
+
+
+def _write(entries: list[tuple]) -> int:
+    """Insert log rows in one transaction: a commit per row takes minutes for a bulk action on a slow disk."""
+    if not entries:
+        return 0
     with connect() as conn:
-        cur = conn.execute(
-            """
-            INSERT INTO operation_logs(user_id, profile_id, event_type, severity, source, torrent_hash, torrent_name, action, message, details_json, actor_type, created_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
-            """,
-            (user_id, int(profile_id or 0) or None, event_type_s, str(severity or "info"), source_s, torrent_hash, torrent_name, action, str(message), _details(details), actor_type, now),
-        )
-        row_id = int(cur.lastrowid)
-    try:
-        maybe_apply_retention(int(profile_id or 0), _log_category(event_type_s, source_s), user_id=user_id)
-    except Exception:
-        # Logging must never fail because cleanup metadata could not be updated.
-        pass
-    if int(profile_id or 0):
+        ids = [
+            int(conn.execute(
+                """
+                INSERT INTO operation_logs(user_id, profile_id, event_type, severity, source, torrent_hash, torrent_name, action, message, details_json, actor_type, created_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                entry,
+            ).lastrowid)
+            for entry in entries
+        ]
+    alerts.report_log_entries(entries)
+    profile_id = int(entries[0][1] or 0)
+    for category, user_id in {(_log_category(entry[2], entry[4]), entry[0]) for entry in entries}:
+        try:
+            maybe_apply_retention(profile_id, category, user_id=user_id)
+        except Exception:
+            # Logging must never fail because cleanup metadata could not be updated.
+            pass
+    if profile_id and _socketio:
         try:
             # Note: Fetch after retention so a row removed immediately by policy is never streamed to the browser.
             with connect() as conn:
-                created = conn.execute("SELECT * FROM operation_logs WHERE id=?", (row_id,)).fetchone()
-            if created:
-                # Note: One room can contain source-only readers, so live transfer logs use the conservative redacted representation.
-                _emit_created_log(int(profile_id), _row_to_public(created, conservative_transfer=True))
+                created = [conn.execute("SELECT * FROM operation_logs WHERE id=?", (row_id,)).fetchone() for row_id in ids[-MAX_LIVE_ROWS:]]
+            for row in created:
+                if row:
+                    # Note: One room can contain source-only readers, so live transfer logs use the conservative redacted representation.
+                    _emit_created_log(profile_id, _row_to_public(row, conservative_transfer=True))
         except Exception:
             # Note: Live delivery is best-effort and must never make log persistence fail.
             pass
-    return row_id
+    return ids[-1]
+
+
+def record(profile_id: int | None, event_type: str, message: str, **fields) -> int:
+    """Insert one operation log row and lazily run retention for its category when due."""
+    return _write([_entry(profile_id, event_type, message, **fields)])
 
 
 def _job_event_type(status: str) -> str:
@@ -393,6 +413,7 @@ def _job_action_label(action: str) -> str:
         "add_magnet": "Magnet link",
         "add_torrent_raw": "Torrent file",
         "set_label": "Set label",
+        "edit_labels": "Edit labels",
         "set_ratio_group": "Set ratio group",
         "set_limits": "Set speed limits",
         "smart_queue_check": "Smart Queue check",
@@ -416,7 +437,7 @@ def _result_summary(result: dict) -> dict:
 
 
 def _result_items_by_hash(result: dict) -> dict[str, dict]:
-    """Index per-torrent action results so job log details show skipped broken hashes inline."""
+    """Index per-torrent action results so job log details show skipped torrents inline."""
     rows = result.get("results") if isinstance((result or {}).get("results"), list) else []
     return {str(item.get("hash")): item for item in rows if isinstance(item, dict) and item.get("hash")}
 
@@ -462,6 +483,15 @@ def record_job_event(profile_id: int, action: str, status: str, payload: dict | 
     if not hashes:
         record(profile_id, event_type, f"{_job_action_label(action)} {status}", severity=severity, source=source, action=action, details=base_details, user_id=user_id, actor_type=actor_type)
         return
+    if len(hashes) > 1 and status in {"queued", "started", "retry"}:
+        # The final state is logged for each torrent; the steps before it would only multiply the rows.
+        record(profile_id, event_type, f"{_job_action_label(action)} {status}: {len(hashes)} torrents", severity=severity, source=source, action=action, details=base_details, user_id=user_id, actor_type=actor_type)
+        return
+    if len(hashes) > 1:
+        # Every row has its own result item; the results of all torrents in every row would grow with the square of their number.
+        base_details["result"] = {key: value for key, value in result.items() if key not in {"results", "errors"}}
+    errors_by_hash = {str(item.get("hash")): item for item in result.get("errors") or [] if isinstance(item, dict)}
+    entries = []
     for h in hashes:
         item = by_hash.get(str(h)) or {}
         result_item = result_by_hash.get(str(h)) or {}
@@ -470,7 +500,10 @@ def record_job_event(profile_id: int, action: str, status: str, payload: dict | 
         if result_item.get("skipped"):
             row_details["skipped"] = result_item.get("skipped")
             row_details["skipped_reason"] = result_item.get("skipped_reason")
-        record(profile_id, "torrent_removed" if action == "remove" and status == "done" else event_type, f"{_job_action_label(action)} {status}: {name}", severity=severity, source=source, torrent_hash=str(h), torrent_name=name, action=action, details=row_details, user_id=user_id, actor_type=actor_type)
+        if str(h) in errors_by_hash:
+            row_details["result_error"] = errors_by_hash[str(h)]
+        entries.append(_entry(profile_id, "torrent_removed" if action == "remove" and status == "done" else event_type, f"{_job_action_label(action)} {status}: {name}", severity=severity, source=source, torrent_hash=str(h), torrent_name=name, action=action, details=row_details, user_id=user_id, actor_type=actor_type))
+    _write(entries)
 
 
 def record_worker_event(profile_id: int, action: str, status: str, message: str, *, payload: dict | None = None, job_id: str | None = None, user_id: int | None = None, error: str = "", details: dict | None = None, actor_type: str = "user") -> None:
@@ -507,11 +540,12 @@ def _torrent_detail(old: dict, patch: dict | None = None) -> dict:
 def record_cache_diff(profile_id: int, added: list[dict], removed: list[str], updated: list[dict], old_rows: dict[str, dict]) -> None:
     """Record torrent cache changes detected by the poller without depending on manual jobs."""
     # Note: This covers full-list polling; live-only completion patches are handled by the same transition logic below.
+    entries, failed = [], []
     for row in added or []:
-        record(profile_id, "torrent_added", f"Torrent added: {row.get('name') or row.get('hash')}", source="poller", actor_type="system", torrent_hash=row.get("hash"), torrent_name=row.get("name"), details={"size": row.get("size"), "path": row.get("path"), "label": row.get("label"), "tracker": row.get("tracker")})
+        entries.append(_entry(profile_id, "torrent_added", f"Torrent added: {row.get('name') or row.get('hash')}", source="poller", actor_type="system", torrent_hash=row.get("hash"), torrent_name=row.get("name"), details={"size": row.get("size"), "path": row.get("path"), "label": row.get("label"), "tracker": row.get("tracker")}))
     for h in removed or []:
         old = old_rows.get(str(h)) or {}
-        record(profile_id, "torrent_removed", f"Torrent removed: {old.get('name') or h}", source="poller", actor_type="system", torrent_hash=str(h), torrent_name=old.get("name"), details={"path": old.get("path"), "label": old.get("label"), "tracker": old.get("tracker")})
+        entries.append(_entry(profile_id, "torrent_removed", f"Torrent removed: {old.get('name') or h}", source="poller", actor_type="system", torrent_hash=str(h), torrent_name=old.get("name"), details={"path": old.get("path"), "label": old.get("label"), "tracker": old.get("tracker")}))
     for patch in updated or []:
         h = str(patch.get("hash") or "")
         old = old_rows.get(h) or {}
@@ -519,7 +553,15 @@ def record_cache_diff(profile_id: int, added: list[dict], removed: list[str], up
         was_complete = _torrent_complete(old)
         is_complete = _torrent_complete(merged)
         if h and not was_complete and is_complete:
-            record(profile_id, "torrent_completed", f"Torrent completed: {old.get('name') or patch.get('name') or h}", source="poller", actor_type="system", torrent_hash=h, torrent_name=old.get("name") or patch.get("name"), details=_torrent_detail(old, patch))
+            entries.append(_entry(profile_id, "torrent_completed", f"Torrent completed: {old.get('name') or patch.get('name') or h}", source="poller", actor_type="system", torrent_hash=h, torrent_name=old.get("name") or patch.get("name"), details=_torrent_detail(old, patch)))
+        if h and old and str(old.get("status") or "") != "Error" and str(merged.get("status") or "") == "Error":
+            failed.append((h, str(merged.get("name") or h), str(merged.get("message") or "storage error"), _torrent_detail(old, patch)))
+    for h, name, reason, details in failed[:MAX_ERROR_ROWS]:
+        entries.append(_entry(profile_id, "torrent_error", f"Torrent stopped with an error: {name} ({reason})", severity="danger", source="poller", actor_type="system", torrent_hash=h, torrent_name=name, details=details))
+    if len(failed) > MAX_ERROR_ROWS:
+        # An unmounted disk stops thousands of torrents at once.
+        entries.append(_entry(profile_id, "torrent_error", f"{len(failed) - MAX_ERROR_ROWS} more torrents stopped with an error at the same time", severity="danger", source="poller", actor_type="system"))
+    _write(entries)
 
 
 def list_logs(profile_id: int, *, limit: int = 200, offset: int = 0, event_type: str = "", q: str = "", hide_jobs: bool = False, hide_automations: bool = False) -> dict:

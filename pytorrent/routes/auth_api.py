@@ -1,6 +1,6 @@
 from __future__ import annotations
 from flask import abort, jsonify, request
-from ..services.auth import current_user, list_users, save_user, delete_user, login_user, logout_user, enabled as auth_enabled, provider as auth_provider, uses_external_provider, external_auth_summary, list_api_tokens, create_api_token, revoke_api_token
+from ..services.auth import LoginThrottled, current_user, list_users, save_user, delete_user, login_user, logout_user, enabled as auth_enabled, provider as auth_provider, uses_external_provider, external_auth_summary, list_api_tokens, create_api_token, revoke_api_token
 from ..services.deletion import DeletionError
 from werkzeug.exceptions import HTTPException
 
@@ -18,7 +18,10 @@ def register_auth_routes(bp):
         if not auth_enabled():
             abort(404)
         data = request.get_json(silent=True) or {}
-        user = login_user(str(data.get("username") or ""), str(data.get("password") or ""))
+        try:
+            user = login_user(str(data.get("username") or ""), str(data.get("password") or ""))
+        except LoginThrottled as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 429
         if not user:
             return jsonify({"ok": False, "error": "Invalid username or password"}), 401
         return _ok({"user": user, "auth_enabled": auth_enabled(), "auth_provider": auth_provider()})

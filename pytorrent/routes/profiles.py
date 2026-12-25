@@ -1,16 +1,21 @@
 from __future__ import annotations
+import logging
+import threading
+
 from ._shared import *
 from ..services.rtorrent.diagnostics import profile_diagnostics, passive_profile_diagnostics
 from ..services import auth
 from ..services.deletion import DeletionError
 from ..utils import human_size
 
+LOGGER = logging.getLogger(__name__)
+
 @bp.get("/profiles")
 def profiles_list():
     profiles = []
     diagnostics = []
     for row in preferences.list_profiles():
-        item = dict(row)
+        item = dict(auth.public_profile(row))
         # Note: Frontend actions can hide write-only operations without trusting this flag; backend still enforces permissions.
         item["can_read"] = auth.can_access_profile(int(item.get("id") or 0), auth.current_user_id() or default_user_id())
         item["can_write"] = auth.can_write_profile(int(item.get("id") or 0), auth.current_user_id() or default_user_id())
@@ -64,7 +69,7 @@ def profiles_update(profile_id: int):
 def profiles_delete(profile_id: int):
     try:
         deleted = preferences.delete_profile(profile_id)
-        return ok({"deleted": deleted, "profiles": preferences.list_profiles(), "active": preferences.active_profile()})
+        return ok({"deleted": deleted, "profiles": [auth.public_profile(row) for row in preferences.list_profiles()], "active": auth.public_profile(preferences.active_profile())})
     except DeletionError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 409
     except ValueError as exc:
@@ -72,27 +77,29 @@ def profiles_delete(profile_id: int):
 
 
 
+def _save_runtime_stats(profile: dict, user_id: int) -> None:
+    profile_id = int(profile["id"])
+    try:
+        if torrent_cache.age_seconds(profile_id) is not None:
+            preferences.save_profile_runtime_stats(profile, torrent_cache.snapshot(profile_id), user_id=user_id)
+    except Exception:
+        LOGGER.warning("Totals of profile %s were not saved", profile_id, exc_info=True)
+
+
 @bp.post("/profiles/<int:profile_id>/activate")
 def profiles_activate(profile_id: int):
     try:
         profile = preferences.activate_profile(profile_id)
         # Note: Profile activation is intentionally DB/cache-only. A broken SCGI endpoint must never block recovery profile selection.
-        try:
-            cached_rows = torrent_cache.snapshot(profile_id)
-            if torrent_cache.age_seconds(profile_id) is not None:
-                preferences.save_profile_runtime_stats(
-                    profile,
-                    cached_rows,
-                    user_id=auth.current_user_id() or default_user_id(),
-                )
-        except Exception:
-            pass
+        user_id = auth.current_user_id() or default_user_id()
+        # The browser waits for this answer before it asks for the list, so the totals of all torrents are counted aside.
+        threading.Thread(target=_save_runtime_stats, args=(profile, user_id), name=f"profile-stats-{profile_id}", daemon=True).start()
         # Note: Return the last application-owned status snapshot immediately; the poller refreshes it asynchronously after selection.
         cached_status = profile_status_cache.get_status(profile_id)
         cached_port_check = cached_port_check_status(profile=profile, user_id=default_user_id())
         poller_control.request_immediate_poll(profile_id)
         return ok({
-            "profile": profile,
+            "profile": auth.public_profile(profile),
             "can_write": auth.can_write_profile(int(profile.get("id") or 0), auth.current_user_id() or default_user_id()),
             "capabilities": auth.capabilities(int(profile.get("id") or 0), auth.current_user_id() or default_user_id()),
             "status_cache": cached_status,
@@ -135,6 +142,7 @@ def profiles_diagnostics_all():
 
 @bp.get("/profiles/export")
 def profiles_export():
+    require_admin()
     return ok(preferences.export_profiles())
 
 
@@ -292,11 +300,24 @@ def ratio_groups_save():
         return jsonify({"ok": False, "error": "Missing group name"}), 400
     if not auth.can_write_profile(int(profile["id"]), default_user_id()):
         return jsonify({"ok": False, "error": "No write access to profile"}), 403
+    action = str(data.get("action") or "stop")
+    if action not in {"stop", "pause", "remove", "remove_data", "move", "set_label"}:
+        return jsonify({"ok": False, "error": f"Unknown action: {action}"}), 400
+    if action == "move" and not str(data.get("move_path") or "").strip().startswith("/"):
+        return jsonify({"ok": False, "error": "Enter the full path for the move action"}), 400
+
+    def number(key, default, kind=int):
+        # Zero is a real value here: it turns the condition off.
+        value = data.get(key)
+        return kind(default if value in (None, "") else value)
+
+    if not any((number("min_ratio", 1, float), number("max_ratio", 2, float), number("seed_time_minutes", 0), number("min_seed_time_minutes", 0))):
+        return jsonify({"ok": False, "error": "Set a ratio or a seed time, otherwise the rule applies to every completed torrent"}), 400
     now = utcnow()
     actor_id = default_user_id()
     with connect() as conn:
         existing = conn.execute("SELECT id FROM ratio_groups WHERE profile_id=? AND lower(name)=lower(?) ORDER BY id LIMIT 1", (profile["id"], name)).fetchone()
-        values = (float(data.get("min_ratio") or 1), float(data.get("max_ratio") or 2), int(data.get("seed_time_minutes") or 0), int(data.get("min_seed_time_minutes") or 0), 1 if data.get("ignore_private", True) else 0, 1 if data.get("ignore_active_upload", True) else 0, int(data.get("active_upload_min_bytes") or 1024), data.get("move_path") or "", data.get("set_label") or "", data.get("action") or "stop", 1 if data.get("enabled", True) else 0, now)
+        values = (number("min_ratio", 1, float), number("max_ratio", 2, float), number("seed_time_minutes", 0), number("min_seed_time_minutes", 0), 1 if data.get("ignore_private", True) else 0, 1 if data.get("ignore_active_upload", True) else 0, number("active_upload_min_bytes", 1024), data.get("move_path") or "", data.get("set_label") or "", action, 1 if data.get("enabled", True) else 0, now)
         if existing:
             conn.execute(
                 """UPDATE ratio_groups SET min_ratio=?,max_ratio=?,seed_time_minutes=?,min_seed_time_minutes=?,ignore_private=?,ignore_active_upload=?,active_upload_min_bytes=?,move_path=?,set_label=?,action=?,enabled=?,updated_at=?,updated_by_user_id=? WHERE id=? AND profile_id=?""",

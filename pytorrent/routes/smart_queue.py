@@ -17,7 +17,29 @@ def smart_queue_get():
         history_total = smart_queue.count_history(profile['id'])
         return ok({'settings': settings, 'exclusions': exclusions, 'history': history, 'history_total': history_total, 'cooldown_remaining_seconds': smart_queue.cooldown_remaining(settings), 'refill_remaining_seconds': smart_queue.refill_remaining(settings), 'surge_refill_remaining_seconds': smart_queue.surge_refill_remaining(settings), 'profile_id': int(profile['id'])})
     except Exception as exc:
-        return jsonify({'ok': False, 'error': str(exc), 'settings': {}, 'exclusions': []})
+        return jsonify({'ok': False, 'error': str(exc), 'settings': {}, 'exclusions': []}), (403 if isinstance(exc, PermissionError) else 500)
+
+
+@bp.get('/smart-queue/status')
+def smart_queue_status():
+    from ..services import smart_queue
+    profile = request_profile()
+    if not profile:
+        return jsonify({'ok': False, 'error': 'No profile'}), 400
+    return ok({**smart_queue.queue_status(int(profile['id'])), 'profile_id': int(profile['id'])})
+
+
+@bp.post('/smart-queue/start-next')
+def smart_queue_start_next():
+    from ..services import smart_queue
+    profile = request_profile()
+    if not profile:
+        return jsonify({'ok': False, 'error': 'No profile'}), 400
+    data = request.get_json(silent=True) or {}
+    hashes = data.get('hashes')
+    if not isinstance(hashes, list) or not hashes or not all(isinstance(h, str) and h for h in hashes):
+        return jsonify({'ok': False, 'error': 'Missing torrent hashes'}), 400
+    return ok(smart_queue.start_next(int(profile['id']), hashes, bool(data.get('wanted', True))))
 
 
 @bp.post('/smart-queue')
@@ -32,7 +54,7 @@ def smart_queue_save():
         settings = smart_queue.save_settings(profile['id'], payload)
         return ok({'settings': settings, 'cooldown_remaining_seconds': smart_queue.cooldown_remaining(settings), 'refill_remaining_seconds': smart_queue.refill_remaining(settings), 'surge_refill_remaining_seconds': smart_queue.surge_refill_remaining(settings), 'profile_id': int(profile['id'])})
     except Exception as exc:
-        return jsonify({'ok': False, 'error': str(exc)})
+        return jsonify({'ok': False, 'error': str(exc)}), (403 if isinstance(exc, PermissionError) else 400)
 
 
 
@@ -85,10 +107,12 @@ def smart_queue_exclusion():
     if not profile:
         return jsonify({'ok': False, 'error': 'No profile'}), 400
     data = request.get_json(silent=True) or {}
-    torrent_hash = str(data.get('hash') or '').strip()
-    if not torrent_hash:
+    raw = data.get('hashes') if isinstance(data.get('hashes'), list) else [data.get('hash')]
+    hashes = list(dict.fromkeys(str(item or '').strip() for item in raw))
+    hashes = [item for item in hashes if item]
+    if not hashes:
         return jsonify({'ok': False, 'error': 'Missing torrent hash'}), 400
-    smart_queue.set_exclusion(profile['id'], torrent_hash, bool(data.get('excluded', True)), str(data.get('reason') or 'manual'))
+    smart_queue.set_exclusions(profile['id'], hashes, bool(data.get('excluded', True)), str(data.get('reason') or 'manual'))
     return ok({'exclusions': smart_queue.list_exclusions(profile['id'])})
 
 @bp.delete('/smart-queue/history')

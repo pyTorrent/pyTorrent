@@ -23,6 +23,7 @@ def _simulation_settings(current: dict[str, Any], data: dict[str, Any] | None = 
         ('refill_interval_minutes', 0, 0),
         ('surge_refill_interval_minutes', 1440, 1),
         ('surge_refill_batch_size', 2000, 1),
+        ('stalled_retry_minutes', 720, 0),
     ):
         if key in data:
             merged[key] = queue._int_setting(data, current, key, default, minimum)
@@ -54,7 +55,7 @@ def _simulation_torrent_item(t: dict[str, Any], reason: str = '', effective_down
         'hash': str(t.get('hash') or ''),
         'name': str(t.get('name') or t.get('hash') or ''),
         'status': str(t.get('status') or ''),
-        'progress': queue._progress_value(t),
+        'progress': queue.progress_value(t),
         'down_rate': down_rate,
         'effective_down_rate': down_rate if effective_down_rate is None else max(0, int(effective_down_rate or 0)),
         'up_rate': int(t.get('up_rate') or 0),
@@ -358,139 +359,45 @@ def _limit_simulation_timeline(timeline: list[dict[str, Any]], maximum: int = 10
 
 
 def dry_run(profile: dict | None = None, user_id: int | None = None, data: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Return a read-only Smart Queue execution plan for current torrents and draft settings."""
-    # Note: Dry-run mirrors the live overflow switch and always ranks active-limit stops from the lowest progress upward.
+    """Return a read-only execution plan. It uses the planner of the live queue, so both always agree."""
     profile = profile or queue.active_profile()
     if not profile:
         return {'ok': False, 'error': 'No active rTorrent profile'}
-    user_id = user_id or queue.default_user_id()
     profile_id = int(profile['id'])
-    current_settings = queue.get_settings(profile_id, user_id)
-    settings = _simulation_settings(current_settings, data or {})
-    torrents = queue.rtorrent.list_torrents(profile)
-    user_excluded = queue._excluded_hashes(profile_id, user_id)
-    stalled_label_hashes = {str(t.get('hash') or '') for t in torrents if queue._has_stalled_label(str(t.get('label') or '')) and t.get('hash')}
-    manage_stopped = True
-    downloading = [
-        t for t in torrents
-        if queue._is_running_download_slot(t)
-        and str(t.get('hash') or '') not in user_excluded
-    ]
-    stopped = [
-        t for t in torrents
-        if str(t.get('hash') or '') not in user_excluded
-        and str(t.get('hash') or '') not in stalled_label_hashes
-        and queue._is_waiting_download_candidate(t, manage_stopped)
-        and not queue._is_running_download_slot(t)
-    ]
-    max_active = max(1, int(settings.get('max_active_downloads') or 5))
-    min_speed = int(settings.get('min_speed_bytes') or 0)
-    min_seeds = int(settings.get('min_seeds') or 0)
-    min_peers = int(settings.get('min_peers') or 0)
-    stalled_seconds = int(settings.get('stalled_seconds') or 300)
-    stop_batch_size = max(1, int(settings.get('stop_batch_size') or 50))
-    enforce_active_limit_immediately = bool(int(settings.get('enforce_active_limit_immediately', 1)))
-    start_grace_seconds = max(0, int(settings.get('start_grace_seconds') or 0))
-    ignore_seed_peer = bool(int(settings.get('ignore_seed_peer') or 0))
-    ignore_speed = bool(int(settings.get('ignore_speed') or 0))
-    protect_active_below_cap = bool(int(settings.get('protect_active_below_cap', 1) or 0))
-    prefer_partial_progress = bool(int(settings.get('prefer_partial_progress', 1) or 0))
-    timer_key = queue._stalled_timer_key(min_speed, min_seeds, min_peers, stalled_seconds, ignore_seed_peer, ignore_speed)
+    settings = _simulation_settings(queue.get_settings(profile_id), data or {})
+    torrents = queue.load_torrents(profile)
     now_ts = datetime.now(timezone.utc).timestamp()
-    start_grace_hashes = queue._load_active_start_grace(profile_id, start_grace_seconds, now_ts)
     simulated_speed = None
     if data and str(data.get('download_speed_bytes') or '').strip():
         try:
             simulated_speed = max(0, int(data.get('download_speed_bytes') or 0))
         except (TypeError, ValueError):
             simulated_speed = None
-    simulated_current_share = int(simulated_speed / max(1, len(downloading))) if simulated_speed is not None and downloading else None
+    context = queue.load_context(profile_id, settings, now_ts)
+    running_count = sum(1 for t in torrents if t['hash'] not in context['excluded'] and queue.is_running_download(t))
+    share = int(simulated_speed / running_count) if simulated_speed is not None and running_count else None
+    if share is not None:
+        for t in torrents:
+            if queue.is_running_download(t):
+                t['down_rate'] = share
+    plan = queue.build_plan(settings, torrents, context, now_ts=now_ts)
 
-    stalled: list[dict[str, Any]] = []
-    stop_eligible: list[dict[str, Any]] = []
-    protected_grace: list[dict[str, Any]] = []
-    warming: list[dict[str, Any]] = []
-    with queue.connect() as conn:
-        for t in downloading:
-            h = str(t.get('hash') or '')
-            simulated = dict(t)
-            if simulated_current_share is not None:
-                simulated['down_rate'] = simulated_current_share
-            if queue._is_low_activity_download(simulated, min_speed, min_seeds, min_peers, stalled_seconds, ignore_seed_peer, ignore_speed):
-                stop_eligible.append(t)
-            if h in start_grace_hashes:
-                protected_grace.append(t)
-                continue
-            if queue._is_stalled_download(simulated, min_speed, min_seeds, min_peers, stalled_seconds, ignore_seed_peer, ignore_speed):
-                row = conn.execute('SELECT first_stalled_at, timer_key FROM smart_queue_stalled WHERE profile_id=? AND torrent_hash=?', (profile_id, h)).fetchone()
-                first_ts = queue._ts(row.get('first_stalled_at')) if row and str(row.get('timer_key') or '') == timer_key else now_ts
-                remaining = max(0, int((first_ts + stalled_seconds) - now_ts))
-                if remaining <= 0:
-                    stalled.append(t)
-                else:
-                    item = _simulation_torrent_item(t, f'stalled timer: {remaining}s left', simulated_current_share)
-                    item['seconds_until_stalled'] = remaining
-                    warming.append(item)
-
-    startable_stopped, source_skipped = queue._split_start_candidates(stopped)
-    candidates = sorted(startable_stopped, key=lambda t: queue._start_candidate_sort_key(t, prefer_partial_progress), reverse=True)
-    stalled_hashes = {str(t.get('hash') or '') for t in stalled}
-    over_limit = max(0, len(downloading) - max_active)
-    def dry_run_sort_speed(t: dict[str, Any]) -> int:
-        return int(simulated_current_share if simulated_current_share is not None else int(t.get('down_rate') or 0))
-
-    hard_limit_rank = sorted(
-        downloading,
-        key=lambda t: (
-            queue._progress_value(t),
-            0 if str(t.get('hash') or '') in stalled_hashes else 1,
-            dry_run_sort_speed(t),
-            int(t.get('seeds') or 0),
-            int(t.get('peers') or 0),
-            str(t.get('hash') or ''),
-        ),
-    )
-    capped_over_limit = min(over_limit, len(hard_limit_rank))
-    # Note: Dry-run mirrors the live overflow switch and still ranks target-limit stops from the lowest progress upward.
-    hard_limit_stop_count = capped_over_limit if enforce_active_limit_immediately else min(capped_over_limit, stop_batch_size)
-    to_stop = hard_limit_rank[:hard_limit_stop_count]
-    stop_hashes = {str(t.get('hash') or '') for t in to_stop}
-    remaining_stop_budget = stop_batch_size if enforce_active_limit_immediately else max(0, stop_batch_size - len(to_stop))
-    free_slots_before_stop = max(0, max_active - len(downloading))
-    replacement_capacity = max(0, len(candidates) - free_slots_before_stop)
-    stalled_replacement_allowed = not (protect_active_below_cap and len(downloading) < max_active and over_limit == 0)
-    stalled_replacement_limit = min(remaining_stop_budget, replacement_capacity) if stalled_replacement_allowed else 0
-    for t in stalled:
-        if stalled_replacement_limit <= 0:
-            break
-        h = str(t.get('hash') or '')
-        if h and h not in stop_hashes:
-            to_stop.append(t)
-            stop_hashes.add(h)
-            stalled_replacement_limit -= 1
-    active_after_stop = max(0, len(downloading) - len(to_stop))
-    available_slots = max(0, max_active - active_after_stop)
-    to_start = candidates[:available_slots]
-    to_label_waiting = candidates[available_slots:]
-    protected_stalled = max(0, len(stalled) - len([h for h in stop_hashes if h in stalled_hashes]))
-
-    active_after_expected = active_after_stop + len(to_start)
-    active_after_rows = [t for t in downloading if str(t.get('hash') or '') not in stop_hashes] + list(to_start)
+    to_stop = plan['overflow'] + plan['replaced']
+    to_start = plan['start'] + plan['retry']
+    stop_hashes = {t['hash'] for t in to_stop}
+    active_after_stop = len(plan['running']) - len(to_stop)
+    active_after_rows = [t for t in plan['running'] if t['hash'] not in stop_hashes] + to_start
     forecast = _build_simulation_forecast(active_after_rows, data or {}, simulated_speed)
     forecast_rates = {str(row.get('hash') or ''): int(row.get('speed_bytes') or 0) for row in forecast.get('rows') or []}
-    current_rates = {str(t.get('hash') or ''): (simulated_current_share if simulated_current_share is not None else int(t.get('down_rate') or 0)) for t in downloading}
 
-    def forecast_rate_for(t: dict[str, Any], default: int = 0) -> int:
-        return int(forecast_rates.get(str(t.get('hash') or ''), default) or 0)
-
-    def current_rate_for(t: dict[str, Any]) -> int:
-        return int(current_rates.get(str(t.get('hash') or ''), int(t.get('down_rate') or 0)) or 0)
+    def current_rate(t: dict[str, Any]) -> int:
+        return int(t.get('down_rate') or 0)
 
     timeline = [
-        {'label': 'Now', 'seconds_from_now': 0, 'description': f'Dry run would stop {len(to_stop)} and start {len(to_start)} torrent(s).', 'kind': 'event'},
+        {'label': 'Now', 'seconds_from_now': 0, 'description': f'Would stop {len(to_stop)} and start {len(to_start)} torrent(s).', 'kind': 'event'},
     ]
-    next_stalled = min([int(item.get('seconds_until_stalled') or 0) for item in warming if int(item.get('seconds_until_stalled') or 0) > 0] or [0])
-    if next_stalled:
+    if plan['warming']:
+        next_stalled = min(int(item['seconds_until_stalled']) for item in plan['warming'])
         timeline.append({'label': 'Next stalled timer', 'seconds_from_now': next_stalled, 'description': 'At least one weak active torrent reaches the stalled threshold.', 'kind': 'event'})
     if int(settings.get('enabled') or 0):
         timeline.append({'label': 'Next full check', 'seconds_from_now': queue.cooldown_remaining(settings), 'description': 'Automatic Smart Queue pass based on cooldown.', 'kind': 'event'})
@@ -500,6 +407,11 @@ def dry_run(profile: dict | None = None, user_id: int | None = None, data: dict[
             timeline.append({'label': 'Next surge refill', 'seconds_from_now': queue.surge_refill_remaining(settings), 'description': 'Optional over-cap batch refill.', 'kind': 'event'})
     timeline.extend(forecast.get('points') or [])
     timeline = _limit_simulation_timeline(sorted(timeline, key=lambda item: int(item.get('seconds_from_now') or 0)), 10)
+    warming = []
+    for t in plan['warming'][:100]:
+        item = _simulation_torrent_item(t, f"stalled timer: {t['seconds_until_stalled']}s left", current_rate(t))
+        item['seconds_until_stalled'] = t['seconds_until_stalled']
+        warming.append(item)
     return {
         'ok': True,
         'dry_run': True,
@@ -508,34 +420,35 @@ def dry_run(profile: dict | None = None, user_id: int | None = None, data: dict[
         'settings': settings,
         'simulated_download_speed_bytes': simulated_speed,
         'summary': {
-            'active_before': len(downloading),
+            'planned_stop': len(to_stop),
+            'planned_start': len(to_start),
+            'active_before': len(plan['running']),
             'active_after_stop': active_after_stop,
-            'active_after_expected': active_after_expected,
-            'max_active_downloads': max_active,
-            'available_slots': available_slots,
-            'over_limit': over_limit,
-            'stoppable_over_limit': capped_over_limit,
-            'hard_limit_stops_planned': hard_limit_stop_count,
-            'enforce_active_limit_immediately': enforce_active_limit_immediately,
-            'stalled_detected': len(stalled),
-            'stalled_protected': protected_stalled,
-            'waiting_candidates': len(candidates),
-            'waiting_labeled': len(to_label_waiting),
-            'excluded': len(user_excluded),
-            'excluded_stalled': len(stalled_label_hashes),
-            'start_grace_protected': len(protected_grace),
-            'source_skipped': len(source_skipped),
+            'active_after_expected': active_after_stop + len(to_start),
+            'max_active_downloads': plan['max_active'],
+            'available_slots': plan['slots'],
+            'over_limit': plan['over_limit'],
+            'stalled_detected': len(plan['stalled']),
+            'stalled_protected': len(plan['stalled']) - len(plan['replaced']) - sum(1 for t in plan['overflow'] if t in plan['stalled']),
+            'stalled_parked': len(plan['parked']),
+            'waiting_candidates': len(plan['candidates']),
+            'waiting_labeled': len(plan['waiting']),
+            'held_after_failure': len(plan['held']),
+            'checking': plan['checking'],
+            'excluded': plan['excluded'],
+            'start_grace_protected': len(plan['protected_grace']),
             'forecastable_downloads': forecast.get('forecastable_count', 0),
             'unforecastable_downloads': forecast.get('unforecastable_count', 0),
         },
         'planned': {
-            'stop': [_simulation_torrent_item(t, 'would stop: stalled or over active limit', current_rate_for(t)) for t in to_stop],
-            'start': [_simulation_torrent_item(t, 'would start: best queued candidate for an available slot', forecast_rate_for(t)) for t in to_start],
-            'waiting': [_simulation_torrent_item(t, 'would remain queued and labeled for Smart Queue', 0) for t in to_label_waiting[:100]],
-            'protected': [_simulation_torrent_item(t, 'protected by start grace', current_rate_for(t)) for t in protected_grace[:100]],
-            'warming': warming[:100],
+            'stop': [_simulation_torrent_item(t, 'over the active limit', current_rate(t)) for t in plan['overflow']]
+                    + [_simulation_torrent_item(t, 'stalled, another torrent waits for the slot', current_rate(t)) for t in plan['replaced']],
+            'start': [_simulation_torrent_item(t, 'best waiting candidate', forecast_rates.get(t['hash'], 0)) for t in plan['start']]
+                     + [_simulation_torrent_item(t, 'stalled before, gets another try in a free slot', forecast_rates.get(t['hash'], 0)) for t in plan['retry']],
+            'waiting': [_simulation_torrent_item(t, 'stays in the queue', 0) for t in plan['waiting'][:100]],
+            'protected': [_simulation_torrent_item(t, 'protected after a fresh start', current_rate(t)) for t in plan['protected_grace'][:100]],
+            'warming': warming,
             'completed': _simulation_completed_rows(forecast),
-            'source_skipped': [_simulation_torrent_item(t, 'not selected by source split', 0) for t in source_skipped[:100]],
         },
         'timeline': timeline,
         'forecast': forecast,
@@ -543,6 +456,5 @@ def dry_run(profile: dict | None = None, user_id: int | None = None, data: dict[
             'Dry run is read-only: no settings, labels, start, stop, or history entries are changed.',
             'The plan uses current torrent data plus draft values from the Smart Queue form.',
             'Optional simulated download speed is treated as total bandwidth and divided between active downloads.',
-            'Timeline forecasts use fair shared speed for simulated mode and do not mutate the live queue.',
         ],
     }

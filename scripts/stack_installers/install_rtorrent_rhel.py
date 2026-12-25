@@ -700,7 +700,17 @@ def rtorrent_bind_address_directive(rtorrent_ref, rtorrent_version=None):
         return "network.bind_address.set"
     return "network.bind_address.ipv4.set"
 
-def build_rtorrent_config_content(username, scgi_port, torrent_port, bind_address_directive, scgi_unix_socket=None):
+def uses_new_command_names(version_text):
+    """rTorrent 0.16.18 renamed some commands and refuses to start with the old names later on."""
+    version = extract_version_tuple(version_text)
+    return version is None or version >= (0, 16, 18)
+
+
+def build_rtorrent_config_content(username, scgi_port, torrent_port, bind_address_directive, scgi_unix_socket=None, rtorrent_version=None):
+    if uses_new_command_names(rtorrent_version):
+        port_range, port_random, http_max = "network.listen.port.range", "network.listen.port.random", "network.http.max_total_connections"
+    else:
+        port_range, port_random, http_max = "network.port_range", "network.port_random", "network.http.max_open"
     # Note: Build the TCP directive explicitly; the previous fallback referenced scgi_line before assignment.
     scgi_line = (
         f"network.scgi.open_local = {scgi_unix_socket}"
@@ -712,11 +722,10 @@ def build_rtorrent_config_content(username, scgi_port, torrent_port, bind_addres
 
 directory.default.set = /home/{username}/downloads
 session.path.set = /home/{username}/.session
-encoding.add = UTF-8
 
 {scgi_line}
-network.port_range.set = {torrent_port}-{torrent_port}
-network.port_random.set = no
+{port_range}.set = {torrent_port}-{torrent_port}
+{port_random}.set = no
 {bind_address_directive} = 0.0.0.0
 
 system.file.allocate.set = 0
@@ -727,15 +736,17 @@ protocol.pex.set = no
 trackers.use_udp.set = no
 protocol.encryption.set = allow_incoming,enable_retry,prefer_plaintext
 
-#schedule2 = tied_directory,6,5,start_tied=
-#schedule2 = untied_directory,7,5,stop_untied=
-schedule2 = session_save,300,300,((session.save))
-schedule2 = watch_directory,60,60,load.normal=/home/{username}/watch/*.torrent
+#schedule = tied_directory,6,5,start_tied=
+#schedule = untied_directory,7,5,stop_untied=
+# Saving the session rewrites the files of all torrents and rTorrent answers nothing meanwhile.
+# Changes of a torrent are saved at once anyway, so a rare full save is enough.
+schedule = session_save,3600,3600,((session.save))
+schedule = watch_directory,60,60,load.normal=/home/{username}/watch/*.torrent
 
 ratio.max.set = -1
 network.xmlrpc.size_limit.set = 33554432
 
-network.http.max_open.set = 64
+{http_max}.set = 64
 network.max_open_sockets.set = 1024
 network.max_open_files.set = 8192
 network.http.dns_cache_timeout.set = 25
@@ -759,9 +770,9 @@ pieces.hash.on_completion.set = 0
 """.lstrip()
 
 
-def write_rtorrent_config(user_home, username, scgi_port, torrent_port, bind_address_directive, *, force_config=False, scgi_unix_socket=None):
+def write_rtorrent_config(user_home, username, scgi_port, torrent_port, bind_address_directive, *, force_config=False, scgi_unix_socket=None, rtorrent_version=None):
     config_path = Path(user_home) / ".rtorrent.rc"
-    config_content = build_rtorrent_config_content(username, scgi_port, torrent_port, bind_address_directive, scgi_unix_socket)
+    config_content = build_rtorrent_config_content(username, scgi_port, torrent_port, bind_address_directive, scgi_unix_socket, rtorrent_version)
 
     if config_path.exists() and not force_config:
         print(f"Config already exists: {config_path}")
@@ -1041,7 +1052,7 @@ def main():
         prepare_user_dirs(args.home, args.user)
         bind_address_directive = rtorrent_bind_address_directive(args.rtorrent_ref, rtorrent_version)
         print(f"Using rTorrent bind address directive: {bind_address_directive}")
-        write_rtorrent_config(args.home, args.user, args.scgi_port, args.torrent_port, bind_address_directive, force_config=args.force_config, scgi_unix_socket=args.scgi_unix_socket or None)
+        write_rtorrent_config(args.home, args.user, args.scgi_port, args.torrent_port, bind_address_directive, force_config=args.force_config, scgi_unix_socket=args.scgi_unix_socket or None, rtorrent_version=extract_version_tuple(args.rtorrent_ref) and args.rtorrent_ref or rtorrent_version)
         runtime_lib_dirs = [f"{libtorrent_install}/lib"]
         if args.rpc_backend == "xmlrpc-c" and xmlrpc_install:
             runtime_lib_dirs.append(f"{xmlrpc_install}/lib")

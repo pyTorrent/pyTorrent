@@ -2,6 +2,7 @@ from __future__ import annotations
 import math
 import re
 from .client import *
+from .state import check_hash
 from .files import set_file_priorities
 
 
@@ -29,6 +30,13 @@ def _hex_to_bits(value: str, limit: int | None = None) -> list[int]:
             bits.extend([0] * (limit - len(bits)))
         return bits[:limit]
     return bits
+
+
+def _seen_flags(value, limit: int) -> list[int]:
+    """d.chunks_seen holds one byte per piece: the number of peers that have it."""
+    text = _clean_hex_bitfield(value or "")
+    flags = [1 if text[index:index + 2] != "00" else 0 for index in range(0, len(text) - 1, 2)]
+    return (flags + [0] * max(0, limit - len(flags)))[:limit]
 
 
 def _chunk_status(completed: int, total: int, seen: bool = False) -> str:
@@ -97,27 +105,13 @@ def _build_piece_cells(total_chunks: int, have_bits: list[int], seen_bits: list[
 def torrent_chunks(profile: dict, torrent_hash: str, max_cells: int = 2048) -> dict:
     """Return ruTorrent-like visual chunk data for one torrent."""
     c = client_for(profile)
-    values = {
-        "bitfield": _clean_hex_bitfield(c.call("d.bitfield", torrent_hash)),
-        "seen": "",
-        "chunk_size": 0,
-        "size_chunks": 0,
-        "completed_chunks": 0,
-        "chunks_hashed": 0,
-    }
-    optional_calls = {
-        "seen": "d.chunks_seen",
-        "chunk_size": "d.chunk_size",
-        "size_chunks": "d.size_chunks",
-        "completed_chunks": "d.completed_chunks",
-        "chunks_hashed": "d.chunks_hashed",
-    }
-    for key, method in optional_calls.items():
-        try:
-            raw = c.call(method, torrent_hash)
-            values[key] = _clean_hex_bitfield(raw) if key == "seen" else int(raw or 0)
-        except Exception:
-            values[key] = "" if key == "seen" else 0
+    methods = ("d.bitfield", "d.chunks_seen", "d.chunk_size", "d.size_chunks", "d.completed_chunks", "d.chunks_hashed")
+    answers = c.multicall([(method, torrent_hash) for method in methods])
+    if isinstance(answers[0], Fault):
+        raise answers[0]
+    # d.chunks_seen has no value for a stopped torrent; the picture is useful without it.
+    values = dict(zip(("bitfield", "seen", "chunk_size", "size_chunks", "completed_chunks", "chunks_hashed"), (0 if isinstance(value, Fault) else value for value in answers)))
+    values["bitfield"] = _clean_hex_bitfield(values["bitfield"] or "")
 
     total_chunks = int(values["size_chunks"] or 0)
     completed = int(values["completed_chunks"] or 0)
@@ -125,7 +119,7 @@ def torrent_chunks(profile: dict, torrent_hash: str, max_cells: int = 2048) -> d
         total_chunks = max(completed, len(values["bitfield"]) * 4)
 
     have_bits = _hex_to_bits(values["bitfield"], total_chunks)
-    seen_bits = _hex_to_bits(values["seen"], total_chunks)
+    seen_bits = _seen_flags(values["seen"], total_chunks)
     cells = _build_piece_cells(total_chunks, have_bits, seen_bits)
 
     visual_cells = _group_cells(cells, max(64, min(10000, int(max_cells or 2048))))
@@ -175,23 +169,19 @@ def torrent_chunk_action(profile: dict, torrent_hash: str, action: str, payload:
     action = str(action or "").strip().lower()
     c = client_for(profile)
     if action == "recheck":
-        # Note: Chunk-view rechecks use the same explicit watcher as bulk rechecks.
-        from .torrents import register_post_check_watch
-        register_post_check_watch(int(profile.get("id") or 0), torrent_hash)
-        c.call("d.check_hash", torrent_hash)
+        # Chunk-view rechecks follow the same after-check policy as bulk rechecks.
+        result = check_hash(c, torrent_hash)
+        if not result["ok"]:
+            raise RuntimeError(result.get("error") or "rTorrent rejected the hash check")
         return {"action": action, "message": "Torrent hash check queued", "scope": "torrent"}
     if action == "prioritize_files":
         first_chunk = max(0, int(payload.get("first_chunk") or 0))
         last_chunk = max(first_chunk, int(payload.get("last_chunk") if payload.get("last_chunk") is not None else first_chunk))
-        priority = max(0, min(3, int(payload.get("priority") or 2)))
+        priority = max(0, min(2, int(payload.get("priority") if payload.get("priority") is not None else 2)))
         matches = _files_touching_chunks(c, torrent_hash, first_chunk, last_chunk)
         if not matches:
             return {"action": action, "updated": [], "errors": [{"error": "No files overlap selected chunk range"}]}
         result = set_file_priorities(profile, torrent_hash, [{"index": m["index"], "priority": priority} for m in matches])
-        try:
-            c.call("d.update_priorities", torrent_hash)
-        except Exception:
-            pass
         result.update({"action": action, "files": matches, "priority": priority, "first_chunk": first_chunk, "last_chunk": last_chunk})
         return result
     raise ValueError("Unknown chunk action")

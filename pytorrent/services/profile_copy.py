@@ -104,6 +104,7 @@ SMART_QUEUE_COPY_KEYS = (
     "protect_active_below_cap",
     "prefer_partial_progress",
     "auto_stop_idle",
+    "stalled_retry_minutes",
 )
 
 

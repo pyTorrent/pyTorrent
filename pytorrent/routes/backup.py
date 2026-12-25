@@ -1,5 +1,6 @@
 from __future__ import annotations
 from ._shared import *
+from ._downloads import attachment_headers
 from ..services import auth
 
 
@@ -124,10 +125,8 @@ def backup_delete(backup_id: int):
 @bp.get("/backup/<int:backup_id>/download")
 def backup_download(backup_id: int):
     try:
-        payload = backup_service.payload_for_backup(backup_id, _backup_user_id())
-        tmp = tempfile.NamedTemporaryFile(prefix="pytorrent-backup-", suffix=".json", delete=False, mode="w", encoding="utf-8")
-        json.dump(payload, tmp, ensure_ascii=False, indent=2)
-        tmp.close()
-        return send_file(tmp.name, as_attachment=True, download_name=f"pytorrent-{payload.get('backup_type') or 'backup'}-{backup_id}.json")
+        payload = backup_service.payload_for_backup(backup_id, _backup_user_id(), require_write=True)
+        name = f"pytorrent-{payload.get('backup_type') or 'backup'}-{backup_id}.json"
+        return Response(json.dumps(payload, ensure_ascii=False, indent=2), headers=attachment_headers(name, "application/json"))
     except Exception as exc:
         return jsonify({"ok": False, "error": str(exc)}), (403 if isinstance(exc, PermissionError) else 400)

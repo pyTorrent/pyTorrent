@@ -1,5 +1,6 @@
 from __future__ import annotations
 import json
+import logging
 import mimetypes
 import re
 import time
@@ -11,9 +12,11 @@ from ..config import BASE_DIR
 from ..db import connect, utcnow
 from .safe_http import fetch_public
 
+LOGGER = logging.getLogger(__name__)
+
 TRACKER_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
 FAVICON_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
-TRACKER_SCAN_LIMIT = 80
+TRACKER_SCAN_LIMIT = 200
 FAVICON_DIR = BASE_DIR / "data" / "tracker_favicons"
 PUBLIC_FAVICON_BASE = "/static/tracker_favicons"
 _TRACKER_SCAN_LOCKS: dict[int, threading.Lock] = {}
@@ -91,19 +94,19 @@ def _read_cached(profile_id: int, hashes: list[str], ttl: int) -> tuple[dict[str
     return cached, fresh
 
 
-def _store(profile_id: int, torrent_hash: str, trackers: list[dict]) -> None:
-    now = utcnow()
-    epoch = _now_epoch()
-    compact = []
-    seen = set()
+def _compact(trackers: list[dict]) -> list[dict]:
+    items: dict[str, dict] = {}
     for item in trackers:
         domain = tracker_domain(str(item.get("url") or item.get("domain") or "")) or str(item.get("domain") or "")
-        if not domain or domain in seen:
-            continue
-        seen.add(domain)
-        compact.append({"domain": domain, "url": str(item.get("url") or "")})
+        if domain:
+            items.setdefault(domain, {"domain": domain, "url": str(item.get("url") or "")})
+    return list(items.values())
+
+
+def _store_many(profile_id: int, trackers_by_hash: dict[str, list[dict]]) -> None:
+    now, epoch = utcnow(), _now_epoch()
     with connect() as conn:
-        conn.execute(
+        conn.executemany(
             """
             INSERT INTO tracker_summary_cache(profile_id, torrent_hash, trackers_json, updated_at, updated_epoch)
             VALUES(?, ?, ?, ?, ?)
@@ -112,7 +115,7 @@ def _store(profile_id: int, torrent_hash: str, trackers: list[dict]) -> None:
               updated_at=excluded.updated_at,
               updated_epoch=excluded.updated_epoch
             """,
-            (profile_id, torrent_hash, json.dumps(compact), now, epoch),
+            [(profile_id, h, json.dumps(trackers), now, epoch) for h, trackers in trackers_by_hash.items()],
         )
 
 
@@ -125,15 +128,15 @@ def summary(profile: dict, hashes: list[str], loader, scan_limit: int = TRACKER_
     missing = [h for h in clean_hashes if h not in fresh]
     errors: list[dict] = []
     scanned_now = 0
-    for h in missing[:max(0, int(scan_limit or 0))]:
-        try:
-            trackers = loader(h)
-            _store(profile_id, h, trackers)
-            cached[h] = [{"domain": tracker_domain(t.get("url") or t.get("domain") or ""), "url": str(t.get("url") or "")} for t in trackers]
-            fresh.add(h)
-            scanned_now += 1
-        except Exception as exc:
-            errors.append({"hash": h, "error": str(exc)})
+    batch = missing[:max(0, int(scan_limit or 0))]
+    if batch:
+        # ``loader`` answers for all hashes at once, so a batch costs one request to rTorrent and one write.
+        loaded = {h: _compact(trackers) for h, trackers in loader(batch).items()}
+        _store_many(profile_id, loaded)
+        cached.update(loaded)
+        fresh.update(loaded)
+        scanned_now = len(loaded)
+        errors.extend({"hash": h, "error": "The torrent is not loaded in rTorrent"} for h in batch if h not in loaded)
     by_hash: dict[str, list[dict]] = {}
     counts: dict[str, dict] = {}
     for h in clean_hashes:
@@ -183,11 +186,15 @@ def warm_summary_cache(profile: dict, hashes: list[str], loader, batch_size: int
         if not lock.acquire(blocking=False):
             return
         try:
-            while True:
-                result = summary(profile, clean_hashes, loader, scan_limit=max(1, int(batch_size or TRACKER_SCAN_LIMIT)), include_favicons=False)
-                if int(result.get("pending") or 0) <= 0 or int(result.get("scanned_now") or 0) <= 0:
-                    break
+            _cached, fresh = _read_cached(profile_id, clean_hashes, TRACKER_CACHE_TTL_SECONDS)
+            missing = [h for h in clean_hashes if h not in fresh]
+            size = max(1, int(batch_size or TRACKER_SCAN_LIMIT))
+            for start in range(0, len(missing), size):
+                loaded = {h: _compact(trackers) for h, trackers in loader(missing[start:start + size]).items()}
+                _store_many(profile_id, loaded)
                 time.sleep(0.05)
+        except Exception as exc:
+            LOGGER.info("Reading trackers of profile %s was interrupted: %s", profile_id, exc)
         finally:
             lock.release()
 
@@ -463,6 +470,15 @@ def favicon_path(domain: str, enabled: bool = True, force: bool = False) -> tupl
     return None, None
 
 
+def forget_removed(profile_id: int, hashes: list[str]) -> int:
+    """Delete the trackers of torrents that are no longer loaded."""
+    with connect() as conn:
+        known = {str(row["torrent_hash"]) for row in conn.execute("SELECT torrent_hash FROM tracker_summary_cache WHERE profile_id=?", (int(profile_id),)).fetchall()}
+        gone = known - set(hashes)
+        conn.executemany("DELETE FROM tracker_summary_cache WHERE profile_id=? AND torrent_hash=?", [(int(profile_id), h) for h in gone])
+    return len(gone)
+
+
 def cached_domains_for_profile(profile_id: int, limit: int = 200) -> list[str]:
     """Return tracker domains already known for a profile from the summary cache."""
     # Note: The background favicon worker reads cached summary rows first, so it does not need the browser sidebar to discover domains.
@@ -470,8 +486,8 @@ def cached_domains_for_profile(profile_id: int, limit: int = 200) -> list[str]:
     seen: set[str] = set()
     with connect() as conn:
         rows = conn.execute(
-            "SELECT trackers_json FROM tracker_summary_cache WHERE profile_id=? ORDER BY updated_epoch DESC LIMIT ?",
-            (int(profile_id), max(1, int(limit or 200))),
+            "SELECT DISTINCT trackers_json FROM tracker_summary_cache WHERE profile_id=?",
+            (int(profile_id),),
         ).fetchall()
     for row in rows:
         try:

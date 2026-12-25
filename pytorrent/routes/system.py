@@ -3,8 +3,12 @@ from ._shared import *
 import bisect
 import logging
 import posixpath
-from ..services import operation_logs, connection_diagnostics
+
+from flask import g
+
+from ..services import operation_logs, connection_diagnostics, rtorrent_activity
 from ..services.frontend_assets import static_hash
+from ..utils import process_cpu_percent
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +50,14 @@ def system_status():
                 "cached": True,
                 "cache_ready": cached is not None,
             })
-        status = rtorrent.system_status(profile, include_disk=False)
+        health = rtorrent.endpoint_health(profile["scgi_url"])
+        if health["consecutive_failures"] and torrent_cache.error(profile_id):
+            # The poller already waits for this rTorrent; a request of a browser must not wait as well.
+            return jsonify({"ok": False, "error": health["last_error"], "code": "rtorrent_unavailable"})
+        torrent_cache.refresh_if_stale(profile, 5)
+        if torrent_cache.error(profile_id):
+            return jsonify({"ok": False, "error": torrent_cache.error(profile_id), "code": "rtorrent_unavailable"})
+        status = rtorrent.system_status(profile, torrent_cache.snapshot(profile_id), include_disk=False)
         status["disk"] = _user_disk_status(profile)
         if bool(profile.get("is_remote")):
             try:
@@ -106,6 +117,15 @@ def connection_diagnostics_get():
     return ok({"diagnostics": connection_diagnostics.passive_snapshot(profile)})
 
 
+@bp.get("/connection/activity")
+def connection_activity_get():
+    """Tell what rTorrent is doing while it does not answer; never asks rTorrent itself."""
+    profile = request_profile()
+    if not profile:
+        return jsonify({"ok": False, "error": "No profile"}), 400
+    return ok({"activity": rtorrent_activity.current(int(profile["id"]))})
+
+
 @bp.post("/connection/diagnostics/probe")
 def connection_diagnostics_probe():
     profile = request_profile()
@@ -150,7 +170,7 @@ def app_status():
             "memory_rss": proc.memory_info().rss,
             "memory_rss_h": rtorrent.human_size(proc.memory_info().rss),
             "threads": proc.num_threads(),
-            "cpu_percent": proc.cpu_percent(interval=None),
+            "cpu_percent": process_cpu_percent(),
             "jobs_total": jobs_total,
             "python": platform.python_version(),
             "platform": platform.platform(),
@@ -159,7 +179,7 @@ def app_status():
             "open_files": _safe_len(proc.open_files) if hasattr(proc, "open_files") else None,
             "connections": _safe_len(lambda: proc.net_connections(kind="inet")) if hasattr(proc, "net_connections") else None,
         },
-        "profile": profile,
+        "profile": auth.public_profile(profile),
         "scgi": None,
     }
     if include_cleanup:
@@ -169,6 +189,9 @@ def app_status():
             status["scgi"] = rtorrent.scgi_diagnostics(profile)
         except Exception as exc:
             status["scgi"] = {"ok": False, "error": str(exc), "url": profile.get("scgi_url")}
+        if not is_admin():
+            for key in ("url", "host", "port", "path"):
+                status["scgi"].pop(key, None)
         try:
             # Note: The diagnostics panel shows the same DL/UL records as the footer.
             status["speed_peaks"] = speed_peaks.current(profile["id"])
@@ -489,10 +512,11 @@ def _path_index_contains(index: list[str], base: str) -> bool:
     base = posixpath.normpath(str(base or "").rstrip("/") or "/")
     if not base or base == "/" or not index:
         return False
-    pos = bisect.bisect_left(index, base)
-    if pos < len(index):
-        candidate = index[pos]
-        return candidate == base or candidate.startswith(base.rstrip("/") + "/")
+    # "/data/a-b" sorts between "/data/a" and "/data/a/x", so the directory and its content are looked up separately.
+    for wanted in (base, base + "/"):
+        pos = bisect.bisect_left(index, wanted)
+        if pos < len(index) and (index[pos] == base or index[pos].startswith(base + "/")):
+            return True
     return False
 
 
@@ -555,7 +579,12 @@ def _profile_storage_root_candidates(profile: dict) -> list[str]:
 def _profile_download_roots(profile: dict) -> list[str]:
     """Return physical Storage browser roots currently accessible to the rTorrent OS user."""
     # Note: Shared root resolution uses cd -P through rTorrent so symlink escapes cannot widen the browser authorization boundary.
-    return preferences.get_profile_storage_roots(profile)
+    # Every root costs a command on the rTorrent host, and one request asks for them up to three times.
+    known = g.setdefault("storage_roots", {})
+    profile_id = int(profile["id"])
+    if profile_id not in known:
+        known[profile_id] = preferences.get_profile_storage_roots(profile)
+    return known[profile_id]
 
 
 def _profile_storage_shortcuts(profile: dict, roots: list[str] | None = None) -> list[dict]:
@@ -753,7 +782,9 @@ def rtorrent_config_save():
         data = request.get_json(silent=True) or {}
         result = rtorrent.set_config(profile, data.get('values') or {}, bool(data.get('apply_now', True)), bool(data.get('apply_on_start')), data.get('clear_keys') or [])
         if not result.get('ok'):
-            return jsonify({'ok': False, 'error': 'Some settings were not saved', 'result': result}), 400
+            labels = {field['key']: field['label'] for field in rtorrent.RTORRENT_CONFIG_FIELDS}
+            failed = '; '.join(f"{labels.get(item['key'], item['key'])}: {item['error']}" for item in result.get('errors') or [])
+            return jsonify({'ok': False, 'error': f"{len(result.get('updated') or [])} setting(s) were saved, these were not: {failed}", 'result': result}), 400
         return ok({'result': result})
     except ValueError as exc:
         return jsonify({'ok': False, 'error': str(exc)}), 400
@@ -774,6 +805,18 @@ def rtorrent_config_reset():
     except Exception as exc:
         return jsonify({'ok': False, 'error': str(exc)}), 400
 
+
+@bp.get('/rtorrent-config/suggestions')
+def rtorrent_config_suggestions():
+    profile = request_profile()
+    if not profile:
+        return jsonify({'ok': False, 'error': 'No profile'}), 400
+    try:
+        return ok({'suggestions': rtorrent.suggestions(profile, len(torrent_cache.snapshot(int(profile['id']))))})
+    except Exception as exc:
+        return jsonify({'ok': False, 'error': str(exc)}), 500
+
+
 @bp.post('/rtorrent-config/generate')
 def rtorrent_config_generate():
     profile = request_profile()
@@ -781,7 +824,7 @@ def rtorrent_config_generate():
         return jsonify({'ok': False, 'error': 'No profile'}), 400
     try:
         data = request.get_json(silent=True) or {}
-        return ok({'config_text': rtorrent.generate_config_text(data.get('values') or {})})
+        return ok({'config_text': rtorrent.generate_config_text(data.get('values') or {}, profile)})
     except ValueError as exc:
         return jsonify({'ok': False, 'error': str(exc)}), 400
     except Exception as exc:
@@ -795,11 +838,10 @@ def traffic_history_get():
     if not profile:
         return ok({'history': {'range': request.args.get('range') or '7d', 'bucket': 'day', 'rows': []}})
     range_name = request.args.get('range') or '7d'
-    if range_name not in {'15m', '1h', '3h', '6h', '24h', '7d', '30d', '90d'}:
-        range_name = '7d'
     try:
         # Note: History reads are side-effect free; the background/foreground poller is the single writer so opening a chart cannot duplicate or timestamp stale speed samples.
-        return ok({'history': traffic_history.history(profile['id'], range_name)})
+        return ok({'history': traffic_history.history(
+            profile['id'], range_name, request.args.get('tz') or '', request.args.get('tz_offset', 0, type=int))})
     except Exception as exc:
         return jsonify({'ok': False, 'error': str(exc), 'history': {'range': range_name, 'rows': []}})
 

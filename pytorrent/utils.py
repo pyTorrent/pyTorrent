@@ -1,6 +1,17 @@
 from __future__ import annotations
-import hashlib
-from pathlib import Path
+
+import psutil
+
+_process: psutil.Process | None = None
+
+
+def process_cpu_percent() -> float:
+    """CPU use of pyTorrent since the last call. A new Process object would always answer 0."""
+    global _process
+    if _process is None:
+        _process = psutil.Process()
+        _process.cpu_percent()
+    return _process.cpu_percent()
 
 
 def human_size(num: int | float | None, suffix: str = "B") -> str:
@@ -14,7 +25,3 @@ def human_size(num: int | float | None, suffix: str = "B") -> str:
 
 def human_rate(num: int | float | None) -> str:
     return f"{human_size(num)}/s"
-
-
-def file_md5(path: Path) -> str:
-    return hashlib.md5(path.read_bytes()).hexdigest()[:12]

@@ -1,130 +1,21 @@
 from __future__ import annotations
 import errno
+import hashlib
+import hmac
 import os
 import posixpath
 import socket
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from urllib.parse import urlparse
-from xmlrpc.client import Binary, dumps, loads
-from xml.parsers.expat import ExpatError
+from xmlrpc.client import Binary, Fault, dumps, loads
 from pathlib import Path as LocalPath
 from ...utils import human_rate, human_size
 from ...db import connect, default_user_id, utcnow
-from ...config import PYTORRENT_TMP_DIR, REMOTE_READ_CHUNK_BYTES
-
-
-_SCGI_ENDPOINT_GATES: dict[tuple[str, int, int], threading.Semaphore] = {}
-_SCGI_ENDPOINT_GATES_LOCK = threading.Lock()
-
-
-def _scgi_max_inflight() -> int:
-    # Note: A small shared SCGI lane prevents background pollers/jobs from opening a burst of parallel XML-RPC sockets to one rTorrent endpoint.
-    try:
-        return max(1, min(8, int(os.environ.get("PYTORRENT_SCGI_MAX_INFLIGHT", "1"))))
-    except (TypeError, ValueError):
-        return 1
-
-
-def _scgi_endpoint_gate(host: str, port: int) -> threading.Semaphore:
-    # Note: Separate rTorrent endpoints keep independent concurrency while clients targeting the same host/port share one gate.
-    limit = _scgi_max_inflight()
-    key = (str(host or "").lower(), int(port), limit)
-    with _SCGI_ENDPOINT_GATES_LOCK:
-        gate = _SCGI_ENDPOINT_GATES.get(key)
-        if gate is None:
-            gate = threading.Semaphore(limit)
-            _SCGI_ENDPOINT_GATES[key] = gate
-        return gate
-
-
-class ScgiMethod:
-    def __init__(self, client: "ScgiRtorrentClient", name: str):
-        self.client = client
-        self.name = name
-
-    def __getattr__(self, name: str):
-        return ScgiMethod(self.client, f"{self.name}.{name}")
-
-    def __call__(self, *args):
-        return self.client.call(self.name, *args)
-
-
-class ScgiRtorrentClient:
-    """XML-RPC over SCGI client for rTorrent network.scgi.open_port."""
-
-    def __init__(self, url: str, timeout: int = 5):
-        parsed = urlparse(url)
-        if parsed.scheme != "scgi":
-            raise ValueError("SCGI URL must start with scgi://")
-        if not parsed.hostname or not parsed.port:
-            raise ValueError("SCGI URL must include host and port, e.g. scgi://127.0.0.1:5000/RPC2")
-        self.host = parsed.hostname
-        self.port = parsed.port
-        self.timeout = timeout
-        self.path = parsed.path or "/RPC2"
-
-    def __getattr__(self, name: str):
-        return ScgiMethod(self, name)
-
-    def call(self, method_name: str, *args):
-        # Note: Retry backoff runs outside the endpoint gate so a failed background call cannot block unrelated UI RPCs while sleeping.
-        return self._call_with_retries(method_name, *args)
-
-    def _call_with_retries(self, method_name: str, *args):
-        body = dumps(args, methodname=method_name, allow_none=True).encode("utf-8")
-        headers = {
-            "CONTENT_LENGTH": str(len(body)),
-            "SCGI": "1",
-            "REQUEST_METHOD": "POST",
-            "REQUEST_URI": self.path,
-            "SCRIPT_NAME": self.path,
-            "SERVER_PROTOCOL": "HTTP/1.1",
-            "CONTENT_TYPE": "text/xml",
-        }
-        header_blob = b"".join(k.encode() + b"\0" + v.encode() + b"\0" for k, v in headers.items())
-        payload = str(len(header_blob)).encode("ascii") + b":" + header_blob + b"," + body
-        attempts = _scgi_retry_attempts()
-        last_exc = None
-        for attempt in range(1, attempts + 1):
-            try:
-                # Note: Only the active socket exchange is serialized; retry sleep intentionally releases the shared SCGI lane.
-                with _scgi_endpoint_gate(self.host, self.port):
-                    with socket.create_connection((self.host, self.port), timeout=self.timeout) as sock:
-                        sock.settimeout(self.timeout)
-                        sock.sendall(payload)
-                        chunks: list[bytes] = []
-                        while True:
-                            chunk = sock.recv(65536)
-                            if not chunk:
-                                break
-                            chunks.append(chunk)
-                response = b"".join(chunks)
-                if not response:
-                    raise ConnectionError("Empty response from rTorrent SCGI")
-                if b"\r\n\r\n" in response:
-                    response = response.split(b"\r\n\r\n", 1)[1]
-                elif b"\n\n" in response:
-                    response = response.split(b"\n\n", 1)[1]
-                response = response.strip()
-                if not response:
-                    # Note: rTorrent can accept the SCGI connection while its XML-RPC endpoint is still warming up.
-                    raise ConnectionError("Empty response body from rTorrent SCGI")
-                try:
-                    result, _ = loads(response)
-                except ExpatError as exc:
-                    # Note: Never leak XML parser diagnostics such as "syntax error: line 1, column 0" to the UI.
-                    raise ConnectionError("Invalid or incomplete XML-RPC response from rTorrent SCGI") from exc
-                return result[0] if len(result) == 1 else result
-            except Exception as exc:
-                last_exc = exc
-                if attempt >= attempts or not _is_transient_scgi_error(exc):
-                    raise
-                time.sleep(_scgi_retry_delay(attempt))
-        raise last_exc or ConnectionError("rTorrent SCGI call failed")
-
-
+from ...config import PYTORRENT_TMP_DIR, REMOTE_READ_CHUNK_BYTES, SECRET_KEY
+from .transport import *
 
 
 # Note: Shared runtime caches and post-check state live in the client module so split service modules keep the same process-wide behavior as the old monolith.
@@ -140,44 +31,50 @@ _REMOTE_PUBLIC_IP_CACHE: dict[int, tuple[float, str]] = {}
 _REMOTE_PUBLIC_IP_TTL_SECONDS = 6 * 60 * 60.0
 PY_MANUAL_PAUSE_FIELD = "py_manual_pause"
 POST_CHECK_DOWNLOAD_LABEL = "To download after check"
-_POST_CHECK_WATCH_TTL_SECONDS = 48 * 60 * 60
-_POST_CHECK_WATCH_MIN_SECONDS = 2.0
-_POST_CHECK_WATCH: dict[int, dict[str, float]] = {}
-_REDOWNLOAD_RECOVERY_WATCH_TTL_SECONDS = 48 * 60 * 60
-_REDOWNLOAD_RECOVERY_WATCH_MIN_SECONDS = 5.0
-_REDOWNLOAD_RECOVERY_MAX_ATTEMPTS = 3
-# Note: Re-download recovery is separate from manual recheck policy because incomplete re-downloads must resume instead of entering Post-check.
-_REDOWNLOAD_RECOVERY_WATCH: dict[int, dict[str, dict]] = {}
-
-def _scgi_retry_attempts() -> int:
-    # Note: Short retry/backoff protects bulk operations from temporary Errno 111 during high rTorrent load.
-    try:
-        return max(1, min(10, int(os.environ.get("PYTORRENT_SCGI_RETRIES", "5"))))
-    except Exception:
-        return 5
-
-
-def _scgi_retry_delay(attempt: int) -> float:
-    return min(5.0, 0.35 * (2 ** max(0, attempt - 1)))
 
 
 def _is_transient_scgi_error(exc: Exception) -> bool:
-    # Note: Retry covers common temporary SCGI/socket errors but does not hide semantic XML-RPC errors.
-    if isinstance(exc, (ConnectionRefusedError, ConnectionResetError, TimeoutError, socket.timeout)):
-        return True
-    err_no = getattr(exc, "errno", None)
-    if err_no in {errno.ECONNREFUSED, errno.ECONNRESET, errno.ETIMEDOUT, errno.EHOSTUNREACH, errno.ENETUNREACH}:
-        return True
-    msg = str(exc).lower()
-    return any(text in msg for text in ("connection refused", "connection reset", "timed out", "timeout", "empty response", "pipe creation failed", "resource temporarily unavailable", "try again", "temporarily unavailable"))
+    """Return True when the same command may succeed a moment later."""
+    if isinstance(exc, Fault):
+        # A Fault is an answer from rTorrent; only a failed fork is worth repeating.
+        return is_fork_failure(exc)
+    return isinstance(exc, (ConnectionError, TimeoutError)) or getattr(exc, "errno", None) in _NETWORK_ERRNOS
 
 
 def client_for(profile: dict) -> ScgiRtorrentClient:
     return ScgiRtorrentClient(profile["scgi_url"], int(profile.get("timeout_seconds") or 5))
 
 
-_UNSUPPORTED_EXEC_METHODS: set[str] = set()
-_EXEC_TARGET_STYLE: dict[str, int] = {}
+# --- Job heartbeat -----------------------------------------------------------
+
+_JOB_HEARTBEAT = threading.local()
+
+
+def set_job_heartbeat(callback) -> None:
+    """Install a callback for the current worker thread; long remote operations call it while they wait."""
+    _JOB_HEARTBEAT.callback = callback
+
+
+def job_heartbeat() -> None:
+    callback = getattr(_JOB_HEARTBEAT, "callback", None)
+    if callback:
+        try:
+            callback()
+        except Exception:
+            pass
+
+
+def rt_quote(value) -> str:
+    """Quote a value that is embedded in an rTorrent command string.
+
+    load.* takes its extra commands as text such as ``d.directory.set=<value>``.
+    Unquoted, a comma, semicolon, space, ``$`` or bracket ends the value early:
+    the torrent lands in the wrong directory without its label, and a crafted
+    value could run other rTorrent commands.
+    """
+    text = "".join(ch for ch in str(value or "") if ord(ch) >= 32)
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
 
 def _rt_execute_preview(method_name: str, call_args: tuple) -> str:
     # Note: Keep shell bodies out of logs, but include the fixed argv0 tag so failures identify the operation.
@@ -195,49 +92,51 @@ def _rt_execute_preview(method_name: str, call_args: tuple) -> str:
     return f"{method_name}({preview})"
 
 
-def _is_rt_xml_response_parse_error(exc: Exception | str) -> bool:
-    # Note: Keep compatibility with old raw Expat messages and the normalized SCGI transport error.
-    msg = str(exc).lower()
-    return any(text in msg for text in (
-        "syntax error: line 1, column 0",
-        "no element found: line 1, column 0",
-        "invalid or incomplete xml-rpc response from rtorrent scgi",
-    ))
-
-
 def is_rtorrent_unavailable_error(exc: Exception | str) -> bool:
     """Return True for transport/startup failures that should be presented as temporary unavailability."""
-    if isinstance(exc, (ConnectionRefusedError, ConnectionResetError, TimeoutError, socket.timeout, ConnectionError)):
+    if isinstance(exc, (Fault, RtorrentAccessError, RtorrentProtocolError)):
+        return False
+    if isinstance(exc, (ConnectionError, TimeoutError)):
         return True
-    err_no = getattr(exc, "errno", None)
-    if err_no in {errno.ECONNREFUSED, errno.ECONNRESET, errno.ETIMEDOUT, errno.EHOSTUNREACH, errno.ENETUNREACH}:
+    if getattr(exc, "errno", None) in _NETWORK_ERRNOS:
         return True
-    if _is_rt_xml_response_parse_error(exc):
-        return True
+    # Error text is all that is left when a message was stored or crossed a process boundary.
     msg = str(exc).lower()
     return any(text in msg for text in (
-        "connection refused", "connection reset", "timed out", "timeout",
-        "empty response", "empty response body", "host is unreachable",
-        "network is unreachable", "pipe creation failed", "resource temporarily unavailable",
-        "try again", "temporarily unavailable",
-        "no valid response was received from rtorrent over scgi",
+        "connection refused", "connection reset", "rtorrent scgi timed out", "rtorrent scgi connection",
+        "empty response", "incomplete response", "invalid or incomplete xml-rpc response",
+        "rtorrent is not responding", "rtorrent is busy", "could not reach rtorrent",
+        "answer exceeded the total time limit", "no valid response was received from rtorrent",
     ))
 
 
 def rtorrent_error_message(exc: Exception | str) -> str:
     """Return a stable user-facing rTorrent error without low-level parser/socket noise."""
     text = str(exc or "").strip()
-    if is_rtorrent_unavailable_error(exc):
-        return "No valid response was received from rTorrent over SCGI. pyTorrent will retry automatically."
-    return text or "rTorrent request failed."
+    if not is_rtorrent_unavailable_error(exc):
+        return text or "rTorrent request failed."
+    kind = getattr(exc, "kind", "")
+    if kind == "refused":
+        reason = "rTorrent refused the connection. Check that it is running and that the SCGI address is correct."
+    elif kind in {"timeout", "busy"}:
+        reason = "rTorrent is not answering in time. It may still be starting, overloaded or hung."
+    elif kind == "circuit_open":
+        reason = text + "."
+    elif kind == "proxy":
+        reason = text + "."
+    else:
+        reason = "No valid response was received from rTorrent over SCGI."
+    return f"{reason} pyTorrent will retry automatically."
 
 
-def _rt_execute_target_variants(method: str, args: tuple) -> list[tuple]:
-    # Note: Depending on version, rTorrent XML-RPC either requires or rejects an empty target; cache the working variant per method.
+# --- execute.* ---------------------------------------------------------------
+
+def _rt_execute_target_variants(c: ScgiRtorrentClient, method: str, args: tuple) -> list[tuple]:
+    # Depending on version, rTorrent either requires or rejects an empty target; the working variant is remembered per endpoint.
     variants = [("", *args), args]
-    preferred = _EXEC_TARGET_STYLE.get(method)
-    if preferred is not None and 0 <= preferred < len(variants):
-        return [variants[preferred]] + [v for i, v in enumerate(variants) if i != preferred]
+    preferred = c.endpoint.exec_target_style.get(method)
+    if preferred == 1:
+        variants.reverse()
     return variants
 
 
@@ -251,272 +150,351 @@ def _is_rt_target_style_error(exc: Exception) -> bool:
     return "unsupported target type" in msg or "target must be" in msg or "target type" in msg
 
 
-def _rt_execute_methods(method: str) -> list[str]:
-    # Note: execute2.* is tried only when the base execute.* method does not exist to avoid false retry errors.
-    methods = [method]
+def _rt_execute_run(c: ScgiRtorrentClient, method: str, args: tuple, *, read_only: bool = False, attempts: int | None = None):
+    """Run one execute.* command with the method name and signature this rTorrent understands.
+
+    Transport errors pass through unchanged, so callers can tell "rTorrent is
+    down" from "the command failed". A command that may already be running is
+    never started again; only failed forks and read-only scripts are repeated.
+    """
+    names = [method]
     if method.startswith("execute."):
-        fallback = method.replace("execute.", "execute2.", 1)
-        if fallback not in _UNSUPPORTED_EXEC_METHODS:
-            methods.append(fallback)
-    return methods
+        names.append(method.replace("execute.", "execute2.", 1))
+    unsupported = c.endpoint.unsupported_exec_methods
+    errors: list[str] = []
+    for method_name in names:
+        if method_name in unsupported:
+            continue
+        for call_args in _rt_execute_target_variants(c, method_name, args):
+            fork_attempt = 0
+            while True:
+                try:
+                    result = c.request(method_name, call_args, idempotent=read_only, attempts=attempts)
+                    c.endpoint.exec_target_style[method_name] = 0 if len(call_args) > len(args) else 1
+                    return result
+                except Fault as exc:
+                    fork_attempt += 1
+                    if is_fork_failure(exc) and fork_attempt < 4:
+                        time.sleep(0.35 * (2 ** (fork_attempt - 1)))
+                        continue
+                    fault = exc
+                    break
+            if _is_rt_method_missing(fault):
+                unsupported.add(method_name)
+                errors.append(f"{method_name}: method not defined")
+                break
+            errors.append(f"{_rt_execute_preview(method_name, call_args)}: {fault}")
+            if not _is_rt_target_style_error(fault):
+                raise RuntimeError("rTorrent execute failed: " + "; ".join(errors)) from fault
+    raise RuntimeError("rTorrent execute failed: " + ("; ".join(errors) or "no execute method is available"))
 
 
 def _rt_execute(c: ScgiRtorrentClient, method: str, *args):
-    """Run rTorrent execute.* as the rTorrent user across XML-RPC variants."""
-    errors: list[str] = []
-    attempts = _scgi_retry_attempts()
-    for attempt in range(1, attempts + 1):
-        errors.clear()
-        transient_seen = False
-        primary_missing = False
-        for method_index, method_name in enumerate(_rt_execute_methods(method)):
-            if method_name in _UNSUPPORTED_EXEC_METHODS:
-                continue
-            if method_index > 0 and not primary_missing:
-                continue
-            for call_args in _rt_execute_target_variants(method_name, args):
-                try:
-                    result = c.call(method_name, *call_args)
-                    if method_name == method:
-                        _EXEC_TARGET_STYLE[method_name] = 0 if call_args and call_args[0] == "" else 1
-                    return result
-                except Exception as exc:
-                    if _is_rt_method_missing(exc):
-                        _UNSUPPORTED_EXEC_METHODS.add(method_name)
-                        if method_name == method:
-                            primary_missing = True
-                        errors.append(f"{method_name}: method not defined")
-                        break
-                    transient_seen = transient_seen or _is_transient_scgi_error(exc)
-                    errors.append(f"{_rt_execute_preview(method_name, call_args)}: {exc}")
-                    if not _is_rt_target_style_error(exc):
-                        break
-        if transient_seen and attempt < attempts:
-            time.sleep(_scgi_retry_delay(attempt))
-            continue
-        break
-    raise RuntimeError("rTorrent execute failed: " + "; ".join(errors))
+    """Run rTorrent execute.* as the rTorrent user."""
+    return _rt_execute_run(c, method, args)
 
 
 def _rt_execute_capture_readonly(c: ScgiRtorrentClient, *args):
-    """Retry only malformed XML replies for execute.capture calls known to be read-only/idempotent.
-
-    This is intentionally separate from _rt_execute: some execute.capture shell snippets mutate
-    the filesystem, so a global XML-parse retry could repeat a command whose result was merely
-    lost on the wire.
-    """
-    attempts = _scgi_retry_attempts()
-    last_exc: Exception | None = None
-    for attempt in range(1, attempts + 1):
-        try:
-            return _rt_execute(c, "execute.capture", *args)
-        except Exception as exc:
-            last_exc = exc
-            if attempt >= attempts or not _is_rt_xml_response_parse_error(exc):
-                raise
-            time.sleep(_scgi_retry_delay(attempt))
-    raise last_exc or RuntimeError("rTorrent execute.capture failed")
+    """Run an execute.capture script that only reads, so a lost answer may be requested again."""
+    return _rt_execute_run(c, "execute.capture", args, read_only=True)
 
 
 def _is_rt_timeout_error(exc: Exception) -> bool:
-    msg = str(exc).lower()
-    return isinstance(exc, (TimeoutError, socket.timeout)) or "timed out" in msg or "timeout" in msg
+    return isinstance(exc, TimeoutError)
 
 
 def _rt_execute_allow_timeout(c: ScgiRtorrentClient, method: str, *args):
+    """Run a command and tolerate a lost answer; the caller must verify the outcome."""
     try:
         return _rt_execute(c, method, *args)
-    except Exception as exc:
-        if _is_rt_timeout_error(exc):
+    except RtorrentUnavailableError as exc:
+        if exc.ambiguous:
             return None
         raise
 
 
 def _rt_execute_once(c: ScgiRtorrentClient, method: str, *args):
-    """Run one execute RPC attempt without retrying a command that may already be active remotely."""
-    # Note: Filesystem jobs use this helper so a socket timeout cannot launch the same expensive command again.
-    errors: list[str] = []
-    primary_missing = False
-    for method_index, method_name in enumerate(_rt_execute_methods(method)):
-        if method_name in _UNSUPPORTED_EXEC_METHODS:
-            continue
-        if method_index > 0 and not primary_missing:
-            continue
-        for call_args in _rt_execute_target_variants(method_name, args):
-            try:
-                result = c.call(method_name, *call_args)
-                if method_name == method:
-                    _EXEC_TARGET_STYLE[method_name] = 0 if call_args and call_args[0] == "" else 1
-                return result
-            except Exception as exc:
-                if _is_rt_method_missing(exc):
-                    _UNSUPPORTED_EXEC_METHODS.add(method_name)
-                    if method_name == method:
-                        primary_missing = True
-                    errors.append(f"{method_name}: method not defined")
-                    break
-                errors.append(f"{_rt_execute_preview(method_name, call_args)}: {exc}")
-                if _is_transient_scgi_error(exc):
-                    raise RuntimeError("rTorrent execute failed: " + errors[-1]) from exc
-                if not _is_rt_target_style_error(exc):
-                    break
-    raise RuntimeError("rTorrent execute failed: " + "; ".join(errors))
+    """Run one execute RPC attempt without any repeat."""
+    return _rt_execute_run(c, method, args, attempts=1)
 
 
 def _rt_execute_once_allow_timeout(c: ScgiRtorrentClient, method: str, *args):
-    """Run one execute RPC attempt and tolerate only an ambiguous socket timeout."""
-    # Note: The caller must verify remote job state after a tolerated timeout instead of starting the job again.
     try:
         return _rt_execute_once(c, method, *args)
-    except Exception as exc:
-        if _is_rt_timeout_error(exc):
+    except RtorrentUnavailableError as exc:
+        if exc.ambiguous:
             return None
         raise
 
 
+def _remote_exact_path(path: str) -> str:
+    """Normalize a path reported by rTorrent. Spaces at its ends belong to the name."""
+    path = str(path or "")
+    if not path.strip():
+        return ""
+    path = posixpath.normpath(path)
+    # POSIX lets normpath keep a double slash at the start, which breaks comparisons.
+    return "/" + path.lstrip("/") if path.startswith("//") else path
+
+
 def _remote_clean_path(path: str) -> str:
-    path = str(path or "").strip()
-    return posixpath.normpath(path) if path else path
+    """Normalize a path typed by a person."""
+    return _remote_exact_path(str(path or "").strip())
 
 
 def _remote_join(*parts: str) -> str:
-    cleaned = [str(p).strip().rstrip("/") for p in parts if str(p).strip()]
-    return posixpath.normpath(posixpath.join(*cleaned)) if cleaned else ""
+    cleaned = [str(p) if index == 0 else str(p).lstrip("/") for index, p in enumerate(p for p in parts if str(p or "").strip())]
+    return _remote_exact_path(posixpath.join(*cleaned)) if cleaned else ""
 
 
-def _run_remote_move(c: ScgiRtorrentClient, src: str, dst: str, poll_interval: float = 2.0, *, overwrite_existing: bool = True) -> None:
-    """Run a remote mv without binding the transfer time to the SCGI timeout."""
-    # Note: Fast same-filesystem renames are polled quickly first; longer cross-filesystem moves back off to the existing low-pressure interval.
-    token = uuid.uuid4().hex
-    status_path = f"/tmp/pytorrent-move-{token}.status"
-    start_script = (
-        'src=$1; dst=$2; status=$3; overwrite=$4; tmp=${status}.tmp; '
-        'rm -f "$status" "$tmp"; '
-        '( '
-        'rc=0; '
-        'parent=${dst%/*}; '
-        'if [ -z "$dst" ] || [ "$dst" = "/" ]; then echo "unsafe destination: $dst" >&2; rc=5; fi; '
-        'if [ $rc -eq 0 ] && [ -n "$parent" ] && [ "$parent" != "$dst" ]; then mkdir -p "$parent" || rc=$?; fi; '
-        'if [ $rc -eq 0 ] && [ "$src" = "$dst" ]; then :; '
-        'elif [ $rc -eq 0 ] && { [ -e "$dst" ] || [ -L "$dst" ]; } && [ ! -e "$src" ] && [ ! -L "$src" ]; then :; '
-        'elif [ $rc -eq 0 ] && [ ! -e "$src" ] && [ ! -L "$src" ]; then echo "source missing: $src" >&2; rc=3; '
-        'elif [ $rc -eq 0 ] && { [ -e "$dst" ] || [ -L "$dst" ]; }; then '
-        'if [ "$overwrite" = "1" ]; then rm -rf -- "$dst" && mv -f -- "$src" "$dst" || rc=$?; '
-        'else echo "destination already exists: $dst" >&2; rc=6; fi; '
-        'elif [ $rc -eq 0 ]; then mv -f -- "$src" "$dst" || rc=$?; '
-        'fi; '
-        'if [ $rc -eq 0 ]; then printf "OK\n" > "$status"; '
-        'else printf "ERR %s\n" "$rc" > "$status"; fi; '
-        'if [ -s "$tmp" ]; then cat "$tmp" >> "$status"; fi; '
-        'rm -f "$tmp" '
-        ') > "$tmp" 2>&1 &'
-    )
-    poll_script = 'status=$1; [ -f "$status" ] && cat "$status" || true'
-    cleanup_script = 'rm -f "$1"'
+# --- Remote background jobs --------------------------------------------------
 
-    _rt_execute_allow_timeout(
-        c, "execute.throw", "sh", "-c", start_script, "pytorrent-move-start",
-        src, dst, status_path, "1" if overwrite_existing else "0",
-    )
+REMOTE_JOB_START_GRACE_SECONDS = 20.0
+REMOTE_JOB_UNREACHABLE_LIMIT_SECONDS = 1800.0
 
-    fast_poll_delays = (0.05, 0.1, 0.2, 0.4)
-    poll_attempt = 0
+_REMOTE_JOB_START = (
+    'status=$1; body=$2; shift 2; pidfile=${status}.pid; umask 077; '
+    # The same job may still be running after a lost answer or a pyTorrent restart: attach to it instead of starting twice.
+    'if [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then exit 0; fi; '
+    'rm -f "$status" "${status}.tmp" "${status}.new" "$pidfile"; '
+    '( rc=0; sh -c "$body" pytorrent-remote-job "$@" || rc=$?; '
+    '{ if [ $rc -eq 0 ]; then echo OK; else echo "ERR $rc"; fi; cat "${status}.tmp"; } > "${status}.new"; '
+    'mv -f "${status}.new" "$status"; rm -f "${status}.tmp" "$pidfile" ) > "${status}.tmp" 2>&1 < /dev/null & '
+    'echo $! > "$pidfile"; if [ -f "$status" ]; then rm -f "$pidfile"; fi'
+)
+_REMOTE_JOB_POLL = (
+    'status=$1; pidfile=${status}.pid; '
+    'if [ -f "$status" ]; then head -c 4000 "$status"; '
+    'elif [ -f "$pidfile" ]; then if kill -0 "$(cat "$pidfile")" 2>/dev/null; then echo RUNNING; '
+    'elif [ -f "$status" ]; then head -c 4000 "$status"; else echo LOST; fi; '
+    'elif [ -f "$status" ]; then head -c 4000 "$status"; else echo UNKNOWN; fi'
+)
+
+
+def _run_remote_job(c: ScgiRtorrentClient, kind: str, body: str, *args: str, poll_interval: float = 2.0) -> None:
+    """Run a long filesystem command on the rTorrent host without holding an SCGI connection.
+
+    The name of the status file is derived from the arguments, so repeating the
+    same job attaches to a run that is still active. It is keyed with the
+    application secret because /tmp may be shared with other users.
+    """
+    identity = "\0".join((kind, *args)).encode("utf-8", "surrogateescape")
+    token = hmac.new(SECRET_KEY.encode("utf-8"), identity, hashlib.sha256).hexdigest()[:32]
+    status_path = f"/tmp/pytorrent-{kind}-{token}.status"
+
+    def start() -> None:
+        _rt_execute_allow_timeout(c, "execute.throw", "sh", "-c", _REMOTE_JOB_START, f"pytorrent-{kind}-start", status_path, body, *args)
+
+    start()
+    started_at = last_contact = time.monotonic()
+    delays = iter((0.05, 0.1, 0.2, 0.4, 0.8))
+    lost = 0
     while True:
-        delay = fast_poll_delays[poll_attempt] if poll_attempt < len(fast_poll_delays) else max(0.25, poll_interval)
-        poll_attempt += 1
-        time.sleep(delay)
+        time.sleep(next(delays, max(0.25, poll_interval)))
+        job_heartbeat()
         try:
-            output = str(_rt_execute_capture_readonly(c, "sh", "-c", poll_script, "pytorrent-move-poll", status_path) or "").strip()
+            output = str(_rt_execute_capture_readonly(c, "sh", "-c", _REMOTE_JOB_POLL, f"pytorrent-{kind}-poll", status_path) or "").strip()
         except Exception as exc:
-            # Note: During bulk moves, rTorrent may briefly not create the execute.capture pipe; polling waits and retries.
-            if _is_rt_timeout_error(exc) or _is_transient_scgi_error(exc):
-                continue
-            raise
-        if not output:
+            if not is_rtorrent_unavailable_error(exc) and "pipe creation failed" not in str(exc).lower():
+                raise
+            # The job keeps running on the remote host while rTorrent is unreachable, but not forever.
+            if time.monotonic() - last_contact > REMOTE_JOB_UNREACHABLE_LIMIT_SECONDS:
+                raise RtorrentUnavailableError(f"Lost contact with rTorrent while waiting for a remote {kind}", ambiguous=True) from exc
             continue
+        last_contact = time.monotonic()
+        first_line = output.splitlines()[0].strip() if output else "UNKNOWN"
+        if first_line == "RUNNING":
+            lost = 0
+            continue
+        if first_line == "UNKNOWN":
+            # The start command got lost; starting again is safe because a running job is detected.
+            if last_contact - started_at > REMOTE_JOB_START_GRACE_SECONDS:
+                raise RuntimeError(f"Remote {kind} did not start on the rTorrent host")
+            if last_contact - started_at > 3.0:
+                start()
+            continue
+        if first_line == "LOST":
+            lost += 1
+            if lost < 3:
+                continue
+            raise RuntimeError(f"Remote {kind} was interrupted, probably because rTorrent was restarted")
         try:
-            _rt_execute(c, "execute.throw", "sh", "-c", cleanup_script, "pytorrent-move-clean", status_path)
+            _rt_execute(c, "execute.throw", "rm", "-f", status_path, f"{status_path}.pid")
         except Exception:
             pass
-        first_line = output.splitlines()[0].strip()
         if first_line == "OK":
             return
-        if first_line.startswith("ERR"):
-            details = "\n".join(output.splitlines()[1:]).strip()
-            raise RuntimeError(details or first_line)
-        raise RuntimeError(output)
+        details = "\n".join(output.splitlines()[1:]).strip()
+        raise RuntimeError(details or f"Remote {kind} failed: {first_line}")
 
 
-def _torrent_data_path(c: ScgiRtorrentClient, torrent_hash: str) -> str:
-    """Return data path as rTorrent sees it; do not touch pyTorrent local FS."""
-    try:
-        src = str(c.call("d.base_path", torrent_hash) or "").strip()
-        if src:
-            return src
-    except Exception:
-        pass
-    directory = str(c.call("d.directory", torrent_hash) or "").strip()
-    name = str(c.call("d.name", torrent_hash) or "").strip()
-    try:
-        is_multi = int(c.call("d.is_multi_file", torrent_hash) or 0)
-    except Exception:
-        is_multi = 0
-    if is_multi:
-        return directory
-    if directory and name:
-        return _remote_join(directory, name)
-    return directory
+# A move inside one filesystem is a rename. Between filesystems the data is copied
+# to a temporary name first and the source is deleted last, so an interrupted move
+# can be repeated and never leaves the only complete copy half deleted.
+_REMOTE_MOVE_BODY = (
+    'src=$1; dst=$2; overwrite=$3; part="${dst}.pytorrent-part"; mark="${dst}.pytorrent-moved"; '
+    'there() { [ -e "$1" ] || [ -L "$1" ]; }; '
+    'case "$dst" in /*[!/]*) ;; *) echo "unsafe destination: $dst"; exit 5;; esac; '
+    '[ "$src" != "$dst" ] || exit 0; '
+    'case "$dst/" in "$src"/*) echo "destination is inside the source: $dst"; exit 5;; esac; '
+    'case "$src/" in "$dst"/*) echo "source is inside the destination: $dst"; exit 5;; esac; '
+    'parent=${dst%/*}; [ -n "$parent" ] || parent=/; mkdir -p -- "$parent" || exit $?; '
+    'if there "$mark"; then if there "$dst"; then rm -rf -- "$src" || exit $?; rm -f -- "$mark"; exit 0; fi; rm -f -- "$mark"; fi; '
+    'if ! there "$src"; then there "$dst" && exit 0; echo "source missing: $src"; exit 3; fi; '
+    'if there "$dst"; then '
+    '[ "$overwrite" = 1 ] || { echo "destination already exists: $dst"; exit 6; }; fi; '
+    'a=$(stat -c %d -- "$src" 2>/dev/null); b=$(stat -c %d -- "$parent" 2>/dev/null); '
+    'if [ -z "$a" ] || [ "$a" = "$b" ]; then '
+    'if there "$dst"; then rm -rf -- "$dst" || exit $?; fi; mv -f -- "$src" "$dst"; exit $?; fi; '
+    'rm -rf -- "$part"; cp -a -- "$src" "$part" || { rc=$?; rm -rf -- "$part"; exit $rc; }; '
+    'if there "$dst"; then rm -rf -- "$dst" || exit $?; fi; '
+    ': > "$mark" || exit $?; mv -f -- "$part" "$dst" || { rc=$?; rm -f -- "$mark"; exit $rc; }; '
+    'rm -rf -- "$src" || exit $?; rm -f -- "$mark"'
+)
+
+
+def _run_remote_move(c: ScgiRtorrentClient, src: str, dst: str, poll_interval: float = 2.0, *, overwrite_existing: bool = False) -> None:
+    """Move data on the rTorrent host. An existing destination is replaced only on explicit request."""
+    _run_remote_job(c, "move", _REMOTE_MOVE_BODY, src, dst, "1" if overwrite_existing else "0", poll_interval=poll_interval)
+
+
+@dataclass
+class TorrentLocation:
+    """Where the payload of one torrent lives on the rTorrent host."""
+
+    hash: str
+    name: str = ""
+    directory: str = ""
+    is_multi_file: bool = False
+    data_path: str = ""
+
+    @property
+    def owns_directory(self) -> bool:
+        """True when the data path was created for this torrent only, so it may be handled as a whole."""
+        return bool(self.data_path) and (not self.is_multi_file or posixpath.basename(self.data_path) == self.name)
+
+
+_LOCATION_FIELDS = ("d.name", "d.directory", "d.is_multi_file", "d.base_path", "d.is_open")
+
+
+def _build_location(torrent_hash: str, name, directory, is_multi_file, base_path, is_open) -> TorrentLocation:
+    item = TorrentLocation(
+        hash=str(torrent_hash), name=str(name or ""), directory=_remote_exact_path(directory), is_multi_file=bool(int(is_multi_file or 0)),
+    )
+    base = _remote_exact_path(base_path)
+    # d.base_path keeps the old value after d.directory.set until the torrent is opened again,
+    # so it is used only when it agrees with the directory rTorrent will really use.
+    if item.is_multi_file:
+        item.data_path = item.directory or base
+    elif base and (not item.directory or posixpath.dirname(base) == item.directory):
+        item.data_path = base
+    elif item.directory and base:
+        item.data_path = _remote_join(item.directory, posixpath.basename(base))
+    elif item.directory and item.name:
+        item.data_path = _remote_join(item.directory, item.name)
+    if not item.data_path.startswith("/"):
+        item.data_path = ""
+    return item
+
+
+def torrent_locations(c: ScgiRtorrentClient, torrent_hashes: list[str]) -> dict[str, TorrentLocation | None]:
+    """Read data locations for many torrents. A missing torrent maps to None; transport errors raise."""
+    hashes = [str(h) for h in torrent_hashes]
+    values = c.multicall([(method, h) for h in hashes for method in _LOCATION_FIELDS])
+    width = len(_LOCATION_FIELDS)
+    locations: dict[str, TorrentLocation | None] = {}
+    for index, h in enumerate(hashes):
+        row = values[index * width:(index + 1) * width]
+        fault = next((value for value in row if isinstance(value, Fault)), None)
+        if fault is not None:
+            if "info-hash" not in str(fault).lower():
+                raise RuntimeError(f"rTorrent could not report the data path: {fault.faultString}")
+            locations[h] = None
+            continue
+        locations[h] = _build_location(h, *row)
+    return locations
+
+
+def all_torrent_locations(c: ScgiRtorrentClient) -> list[TorrentLocation]:
+    rows = c.call("d.multicall2", "", "main", "d.hash=", *(f"{method}=" for method in _LOCATION_FIELDS)) or []
+    return [_build_location(*row) for row in rows]
+
+
+def paths_overlap(first: str, second: str) -> bool:
+    """Return True when the paths are equal or one contains the other."""
+    a, b = first.rstrip("/") + "/", second.rstrip("/") + "/"
+    return bool(first and second) and (a.startswith(b) or b.startswith(a))
+
+
+class LocationIndex:
+    """Data locations of all torrents, kept for the duration of one job.
+
+    Every removal with data needs to know who else uses the directory. Reading
+    that list takes seconds with tens of thousands of torrents, so it is read
+    again only when it is old or the number of torrents changed behind our back.
+    """
+
+    MAX_AGE_SECONDS = 60.0
+
+    def __init__(self, c: ScgiRtorrentClient) -> None:
+        self._client = c
+        self._items: dict[str, TorrentLocation] = {}
+        self._read_at: float | None = None
+
+    def all(self) -> list[TorrentLocation]:
+        if self._read_at is None or time.monotonic() - self._read_at > self.MAX_AGE_SECONDS or not self._count_matches():
+            read_at = time.monotonic()
+            self._items = {item.hash: item for item in all_torrent_locations(self._client)}
+            self._read_at = read_at
+        return list(self._items.values())
+
+    def _count_matches(self) -> bool:
+        try:
+            return int(self._client.call("view.size", "", "main")) == len(self._items)
+        except Fault:
+            return False
+
+    def forget(self, torrent_hash: str) -> None:
+        self._items.pop(str(torrent_hash), None)
+
+
+def _torrent_file_paths(c: ScgiRtorrentClient, location: TorrentLocation) -> list[str]:
+    """Return absolute paths of all files that belong to one torrent."""
+    if not location.is_multi_file:
+        return [location.data_path] if location.data_path else []
+    rows = c.call("f.multicall", location.hash, "", "f.path=") or []
+    return [_remote_join(location.data_path, str(row[0])) for row in rows if row and str(row[0] or "").strip()]
+
+
+def _remote_paths_exist(c: ScgiRtorrentClient, paths: list[str]) -> list[bool]:
+    """Check on the rTorrent host which paths exist."""
+    script = 'for p in "$@"; do if [ -e "$p" ] || [ -L "$p" ]; then echo 1; else echo 0; fi; done'
+    flags: list[bool] = []
+    for offset in range(0, len(paths), 64):
+        batch = paths[offset:offset + 64]
+        lines = str(_rt_execute_capture_readonly(c, "sh", "-c", script, "pytorrent-exists", *batch) or "").split()
+        if len(lines) != len(batch):
+            raise RuntimeError("Cannot check paths on the rTorrent host")
+        flags.extend(line == "1" for line in lines)
+    return flags
 
 
 def _safe_rm_rf_path(path: str) -> str:
-    path = _remote_clean_path(path)
-    if not path or path in {"/", "."}:
-        raise ValueError("Refusing to remove an unsafe data path")
-    if path.rstrip("/").count("/") < 1:
-        raise ValueError(f"Refusing to remove an unsafe data path: {path}")
+    path = _remote_exact_path(path)
+    if not path.startswith("/") or path.rstrip("/").count("/") < 2 or ".." in path.split("/"):
+        # A top-level directory such as /downloads or /home is never the data of a single torrent.
+        raise ValueError(f"Refusing to remove an unsafe data path: {path or '(empty)'}")
     return path
 
 
-def _run_remote_rm(c: ScgiRtorrentClient, path: str, poll_interval: float = 2.0) -> None:
-    # Note: rm -rf runs in the background on the rTorrent side, so long deletes do not hold a single SCGI connection.
-    token = uuid.uuid4().hex
-    status_path = f"/tmp/pytorrent-rm-{token}.status"
-    script = (
-        'target=$1; status=$2; tmp=${status}.tmp; '
-        'rm -f "$status" "$tmp"; '
-        '( rc=0; '
-        'if [ -z "$target" ] || [ "$target" = "/" ] || [ "$target" = "." ]; then echo "unsafe remove target: $target" >&2; rc=5; '
-        'else rm -rf -- "$target" || rc=$?; fi; '
-        'if [ $rc -eq 0 ]; then printf "OK\n" > "$status"; else printf "ERR %s\n" "$rc" > "$status"; fi; '
-        'if [ -s "$tmp" ]; then cat "$tmp" >> "$status"; fi; '
-        'rm -f "$tmp" ) > "$tmp" 2>&1 &'
-    )
-    poll_script = 'status=$1; [ -f "$status" ] && cat "$status" || true'
-    cleanup_script = 'rm -f "$1"'
-    _rt_execute_allow_timeout(c, "execute.throw", "sh", "-c", script, "pytorrent-rm-start", path, status_path)
-    while True:
-        time.sleep(max(0.25, poll_interval))
-        try:
-            output = str(_rt_execute_capture_readonly(c, "sh", "-c", poll_script, "pytorrent-rm-poll", status_path) or "").strip()
-        except Exception as exc:
-            # Note: Remove uses the same safe polling as move, so a temporary missing pipe does not fail the whole queue.
-            if _is_rt_timeout_error(exc) or _is_transient_scgi_error(exc):
-                continue
-            raise
-        if not output:
-            continue
-        try:
-            _rt_execute(c, "execute.throw", "sh", "-c", cleanup_script, "pytorrent-rm-clean", status_path)
-        except Exception:
-            pass
-        first_line = output.splitlines()[0].strip()
-        if first_line == "OK":
-            return
-        if first_line.startswith("ERR"):
-            details = "\n".join(output.splitlines()[1:]).strip()
-            raise RuntimeError(details or first_line)
-        raise RuntimeError(output)
+_REMOTE_RM_BODY = (
+    'case "$1" in /*[!/]*) ;; *) echo "unsafe remove target: $1"; exit 5;; esac; rm -rf -- "$1"'
+)
 
+
+def _run_remote_rm(c: ScgiRtorrentClient, path: str, poll_interval: float = 2.0) -> None:
+    """Delete data on the rTorrent host in the background, so long deletes do not block SCGI."""
+    _run_remote_job(c, "rm", _REMOTE_RM_BODY, path, poll_interval=poll_interval)
 
 
 def remote_can_write_directory(profile: dict, path: str) -> dict:
@@ -542,18 +520,54 @@ def remote_can_write_directory(profile: dict, path: str) -> dict:
     ok = output.startswith("OK")
     return {"ok": ok, "path": clean, "message": output.split("\t", 1)[1] if "\t" in output else output}
 
-def _remove_torrent_data(c: ScgiRtorrentClient, torrent_hash: str) -> dict:
-    data_path = _safe_rm_rf_path(_torrent_data_path(c, torrent_hash))
-    try:
-        c.call("d.stop", torrent_hash)
-    except Exception:
-        pass
-    try:
-        c.call("d.close", torrent_hash)
-    except Exception:
-        pass
-    _run_remote_rm(c, data_path)
-    return {"hash": torrent_hash, "removed_path": data_path}
+_REMOTE_RM_FILES_BODY = (
+    'root=$1; shift; case "$root" in /*[!/]*) ;; *) echo "unsafe remove target: $root"; exit 5;; esac; rc=0; '
+    'for f in "$@"; do rm -f -- "$root/$f" || rc=1; '
+    # Remove only the directories that became empty because of this torrent.
+    'd=$f; while case "$d" in */*) true;; *) false;; esac; do d=${d%/*}; rmdir -- "$root/$d" 2>/dev/null || break; done; done; exit $rc'
+)
+
+
+def _remove_torrent_data(c: ScgiRtorrentClient, torrent_hash: str, locations: LocationIndex | None = None) -> dict:
+    """Delete the data of one torrent without touching anything that belongs to other torrents.
+
+    The usual case removes the whole data path. When the torrent shares its
+    directory with other torrents, or lives directly in a common directory, only
+    its own files are removed, and files used by another torrent are kept.
+    """
+    h = str(torrent_hash)
+    location = torrent_locations(c, [h]).get(h)
+    if location is None:
+        raise RuntimeError(f"Could not find info-hash {h}")
+    data_path = _safe_rm_rf_path(location.data_path)
+    protected = [_remote_exact_path(value) for value in c.multicall([("directory.default",), ("session.path",)]) if isinstance(value, str) and value.startswith("/")]
+    others = [item for item in (locations or LocationIndex(c)).all() if item.hash != h and item.data_path and paths_overlap(item.data_path, data_path)]
+    result: dict = {"hash": h, "removed_path": data_path}
+    in_protected = any(path == data_path or path.startswith(data_path + "/") for path in protected)
+    whole = location.owns_directory and not others and not in_protected
+    remove_files: list[str] = []
+    if not whole:
+        own = _torrent_file_paths(c, location)
+        used = {path for item in others for path in _torrent_file_paths(c, item)}
+        remove_files = [path for path in own if path not in used]
+        result["shared_data"] = True
+        result["kept_files"] = len(own) - len(remove_files)
+        result["removed_files"] = len(remove_files)
+    c.multicall([("d.stop", h), ("d.close", h)])
+    if whole:
+        _run_remote_rm(c, data_path)
+    elif not location.is_multi_file:
+        if remove_files:
+            _run_remote_rm(c, data_path)
+    else:
+        relative = [path[len(data_path) + 1:] for path in remove_files if path.startswith(data_path + "/")]
+        for offset in range(0, len(relative), 200):
+            batch = relative[offset:offset + 200]
+            _run_remote_job(c, "rm-files", _REMOTE_RM_FILES_BODY, data_path, *batch)
+    if result.get("kept_files") and not remove_files:
+        result["removed_path"] = ""
+        result["note"] = "The data was kept because another torrent uses it."
+    return result
 
 
 __all__ = [name for name in globals() if not name.startswith('__')]

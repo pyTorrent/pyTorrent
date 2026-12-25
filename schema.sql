@@ -364,6 +364,7 @@ CREATE TABLE IF NOT EXISTS smart_queue_settings (
   protect_active_below_cap INTEGER DEFAULT 1,
   prefer_partial_progress INTEGER DEFAULT 1,
   auto_stop_idle INTEGER DEFAULT 0,
+  stalled_retry_minutes INTEGER DEFAULT 720,
   updated_at TEXT NOT NULL,
   PRIMARY KEY(profile_id)
 );
@@ -409,11 +410,13 @@ CREATE TABLE IF NOT EXISTS smart_queue_history (
 CREATE INDEX IF NOT EXISTS idx_smart_queue_history_profile_created ON smart_queue_history(profile_id, created_at);
 
 
-CREATE TABLE IF NOT EXISTS smart_queue_auto_labels (
+CREATE TABLE IF NOT EXISTS smart_queue_holds (
   profile_id INTEGER NOT NULL,
   torrent_hash TEXT NOT NULL,
-  previous_label TEXT,
-  created_at TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  attempts INTEGER DEFAULT 1,
+  retry_at REAL NOT NULL,
+  message TEXT DEFAULT '',
   updated_at TEXT NOT NULL,
   PRIMARY KEY(profile_id, torrent_hash)
 );
@@ -620,4 +623,47 @@ CREATE TABLE IF NOT EXISTS tracker_favicon_cache (
   updated_at TEXT NOT NULL,
   updated_epoch REAL DEFAULT 0,
   error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS alert_targets (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  profile_id INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  name TEXT NOT NULL,
+  url TEXT DEFAULT '',
+  recipient TEXT DEFAULT '',
+  secret TEXT DEFAULT '',
+  events_json TEXT NOT NULL DEFAULT '[]',
+  enabled INTEGER DEFAULT 1,
+  last_sent_at TEXT,
+  last_error TEXT DEFAULT '',
+  created_by_user_id INTEGER,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_alert_targets_profile ON alert_targets(profile_id, enabled);
+
+CREATE TABLE IF NOT EXISTS qbt_categories (
+  profile_id INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  save_path TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY(profile_id, name)
+);
+CREATE TABLE IF NOT EXISTS qbt_torrents (
+  profile_id INTEGER NOT NULL,
+  torrent_hash TEXT NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL DEFAULT '',
+  save_path TEXT NOT NULL DEFAULT '',
+  size INTEGER NOT NULL DEFAULT 0,
+  is_magnet INTEGER NOT NULL DEFAULT 0,
+  job_id TEXT,
+  ratio_limit REAL NOT NULL DEFAULT -2,
+  seeding_time_limit INTEGER NOT NULL DEFAULT -2,
+  inactive_seeding_time_limit INTEGER NOT NULL DEFAULT -2,
+  added_at INTEGER NOT NULL,
+  seeding_since INTEGER NOT NULL DEFAULT 0,
+  limit_job_id TEXT,
+  missing_since INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(profile_id, torrent_hash)
 );

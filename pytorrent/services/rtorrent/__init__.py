@@ -6,4 +6,6 @@ from .diagnostics import *
 from .files import *
 from .config import *
 from .torrents import *
+from .transfer import *
 from .chunks import *
+from .tuning import *

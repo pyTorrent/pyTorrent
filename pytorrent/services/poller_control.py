@@ -5,7 +5,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any
 from ..db import connect, utcnow
-from ..config import POLL_INTERVAL, MIN_POLL_INTERVAL_SECONDS
+from ..config import MIN_POLL_INTERVAL_SECONDS
 
 POLLING_PROFILES = {"auto", "low_cpu", "real_time", "custom"}
 
@@ -19,7 +19,6 @@ PROFILE_PRESETS = {
         "live_stats_interval_seconds": 3.0,
         "torrent_list_interval_seconds": 30.0,
         "system_stats_interval_seconds": 5.0,
-        "tracker_stats_interval_seconds": 300.0,
         "disk_stats_interval_seconds": 60.0,
         "queue_stats_interval_seconds": 15.0,
         "slow_stats_interval_seconds": 60.0,
@@ -41,7 +40,6 @@ PROFILE_PRESETS = {
         "live_stats_interval_seconds": 10.0,
         "torrent_list_interval_seconds": 180.0,
         "system_stats_interval_seconds": 30.0,
-        "tracker_stats_interval_seconds": 900.0,
         "disk_stats_interval_seconds": 300.0,
         "queue_stats_interval_seconds": 60.0,
         "slow_stats_interval_seconds": 300.0,
@@ -63,7 +61,6 @@ PROFILE_PRESETS = {
         "live_stats_interval_seconds": 3.0,
         "torrent_list_interval_seconds": 30.0,
         "system_stats_interval_seconds": 5.0,
-        "tracker_stats_interval_seconds": 300.0,
         "disk_stats_interval_seconds": 60.0,
         "queue_stats_interval_seconds": 15.0,
         "slow_stats_interval_seconds": 60.0,
@@ -98,7 +95,6 @@ SAFE_FALLBACK_MINIMUMS = {
     "live_stats_interval_seconds": 3.0,
     "torrent_list_interval_seconds": 30.0,
     "system_stats_interval_seconds": 5.0,
-    "tracker_stats_interval_seconds": 300.0,
     "disk_stats_interval_seconds": 60.0,
     "queue_stats_interval_seconds": 15.0,
     "slow_stats_interval_seconds": 60.0,
@@ -177,7 +173,6 @@ def normalize_settings(data: dict | None) -> dict:
         "live_stats_interval_seconds": _coerce_float(raw.get("live_stats_interval_seconds"), DEFAULTS["live_stats_interval_seconds"], MIN_POLL_INTERVAL_SECONDS, 300.0),
         "torrent_list_interval_seconds": _coerce_float(raw.get("torrent_list_interval_seconds"), DEFAULTS["torrent_list_interval_seconds"], MIN_POLL_INTERVAL_SECONDS, 1800.0),
         "system_stats_interval_seconds": _coerce_float(raw.get("system_stats_interval_seconds"), DEFAULTS["system_stats_interval_seconds"], MIN_POLL_INTERVAL_SECONDS, 600.0),
-        "tracker_stats_interval_seconds": _coerce_float(raw.get("tracker_stats_interval_seconds"), DEFAULTS["tracker_stats_interval_seconds"], MIN_POLL_INTERVAL_SECONDS, 3600.0),
         "disk_stats_interval_seconds": _coerce_float(raw.get("disk_stats_interval_seconds"), DEFAULTS["disk_stats_interval_seconds"], MIN_POLL_INTERVAL_SECONDS, 3600.0),
         "queue_stats_interval_seconds": _coerce_float(raw.get("queue_stats_interval_seconds"), DEFAULTS["queue_stats_interval_seconds"], MIN_POLL_INTERVAL_SECONDS, 3600.0),
         "slow_stats_interval_seconds": _coerce_float(raw.get("slow_stats_interval_seconds"), DEFAULTS["slow_stats_interval_seconds"], MIN_POLL_INTERVAL_SECONDS, 3600.0),
@@ -261,13 +256,11 @@ def request_disk_poll(profile_id: int) -> None:
 @dataclass
 class ProfilePollState:
     profile_id: int
-    last_fast_at: float = 0.0
     last_live_at: float = 0.0
     last_list_at: float = 0.0
     last_system_at: float = 0.0
     last_history_at: float = 0.0
     last_slow_at: float = 0.0
-    last_tracker_at: float = 0.0
     last_disk_at: float = 0.0
     last_queue_at: float = 0.0
     last_heartbeat_at: float = 0.0
@@ -376,10 +369,6 @@ def effective_slow_interval(settings: dict, state: ProfilePollState) -> float:
     return max(MIN_POLL_INTERVAL_SECONDS, float(settings.get(key) or DEFAULTS[key]))
 
 
-def effective_fast_interval(settings: dict, state: ProfilePollState) -> float:
-    return effective_live_interval(settings, state)
-
-
 def should_live_poll(now: float, settings: dict, state: ProfilePollState) -> bool:
     return (now - state.last_live_at) >= effective_live_interval(settings, state)
 
@@ -388,20 +377,12 @@ def should_list_poll(now: float, settings: dict, state: ProfilePollState) -> boo
     return (now - state.last_list_at) >= effective_list_interval(settings, state)
 
 
-def should_fast_poll(now: float, settings: dict, state: ProfilePollState) -> bool:
-    return should_live_poll(now, settings, state)
-
-
 def should_system_poll(now: float, settings: dict, state: ProfilePollState) -> bool:
     return (now - state.last_system_at) >= effective_system_interval(settings, state)
 
 
 def should_slow_poll(now: float, settings: dict, state: ProfilePollState) -> bool:
     return (now - state.last_slow_at) >= effective_slow_interval(settings, state)
-
-
-def should_tracker_poll(now: float, settings: dict, state: ProfilePollState) -> bool:
-    return (now - state.last_tracker_at) >= float(settings["tracker_stats_interval_seconds"])
 
 
 def should_disk_poll(now: float, settings: dict, state: ProfilePollState) -> bool:

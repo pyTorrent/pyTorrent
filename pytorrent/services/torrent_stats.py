@@ -5,12 +5,11 @@ import time
 from typing import Any
 from ..db import connect, utcnow
 from . import rtorrent
-from .torrent_cache import torrent_cache
 
 CACHE_SECONDS = 15 * 60
 _STARTUP_DELAY_SECONDS = 3 * 60
 _STARTED_AT = time.monotonic()
-_LOCK = threading.Lock()
+_LOCKS: dict[int, threading.Lock] = {}
 _BACKGROUND_LOCK = threading.Lock()
 _BACKGROUND_PROFILE_IDS: set[int] = set()
 
@@ -92,8 +91,7 @@ def _save(profile_id: int, payload: dict[str, Any]) -> dict[str, Any]:
 def collect(profile: dict) -> dict[str, Any]:
     """Collect heavier torrent/file statistics on demand or every cache window."""
     profile_id = int(profile.get("id") or 0)
-    # Use download-level aggregates for statistics. This replaces one f.multicall
-    # per torrent while preserving the existing torrent_cache.refresh side effect.
+    # Download-level aggregates; one f.multicall per torrent would take minutes in a large library.
     torrents = rtorrent.list_torrent_aggregate_stats(profile)
     total_torrent_size = sum(int(t.get("size") or 0) for t in torrents)
     seeds_total = sum(int(t.get("seeds") or 0) for t in torrents)
@@ -104,9 +102,6 @@ def collect(profile: dict) -> dict[str, Any]:
     file_count = sum(int(t.get("file_count") or 0) for t in torrents)
     errors: list[dict[str, str]] = []
 
-    # Keep the original cache refresh behavior unchanged; other consumers may
-    # rely on the full snapshot being refreshed after the statistics pass.
-    torrent_cache.refresh(profile)
     payload = {
         "profile_id": profile_id,
         "torrent_count": len(torrents),
@@ -136,29 +131,13 @@ def get(profile: dict | None, force: bool = False) -> dict[str, Any]:
         return _empty(0, "No active rTorrent profile")
     profile_id = int(profile.get("id") or 0)
     cached = _load_cached(profile_id)
-    if cached and not force and not cached.get("stale"):
-        return cached
     if cached and not force:
         return cached
-    with _LOCK:
+    with _LOCKS.setdefault(profile_id, threading.Lock()):
         cached = _load_cached(profile_id)
         if cached and not force and not cached.get("stale"):
             return cached
         return collect(profile)
-
-
-def maybe_refresh(profile: dict | None, force: bool = False) -> dict[str, Any] | None:
-    if not profile:
-        return None
-    if not force and time.monotonic() - _STARTED_AT < _STARTUP_DELAY_SECONDS:
-        return None
-    cached = _load_cached(int(profile.get("id") or 0))
-    if cached and not cached.get("stale") and not force:
-        return cached
-    try:
-        return get(profile, force=True)
-    except Exception:
-        return cached
 
 
 def queue_refresh(socketio, profile: dict | None, force: bool = False, emit_update: bool = True, room: str | None = None) -> dict[str, Any] | None:

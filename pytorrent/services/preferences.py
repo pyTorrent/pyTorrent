@@ -155,9 +155,9 @@ RECOMMENDED_TABLE_COLUMNS = {
     },
     "widths": {
         "select": 44, "name": 389, "status": 83, "size": 75, "progress": 177,
-        "down_rate": 60, "up_rate": 55, "eta": 53, "seeds": 44, "peers": 49,
-        "ratio": 47, "path": 135, "label": 67, "ratio_group": 87,
-        "down_total": 82, "to_download": 89, "up_total": 44, "created": 150,
+        "down_rate": 60, "up_rate": 55, "eta": 53, "seeds": 62, "peers": 62,
+        "ratio": 60, "path": 135, "label": 100, "ratio_group": 87,
+        "down_total": 82, "to_download": 89, "up_total": 82, "created": 150,
         "last_activity": 150, "priority": 80, "state": 70, "active": 70, "complete": 82, "hashing": 82,
         "message": 220, "hash": 280,
     },
@@ -203,12 +203,6 @@ def apply_recommended_table_columns(user_id: int | None = None, profile_id: int 
             (user_id, profile_id, value, now, now),
         )
     return get_preferences(user_id, profile_id)
-
-def bootstrap_css_url(theme: str | None) -> str:
-    from .frontend_assets import bootstrap_css_path
-
-    return bootstrap_css_path(theme)
-
 
 def _int_setting(data: dict, key: str, default: int, minimum: int, maximum: int) -> int:
     try:
@@ -351,7 +345,7 @@ def _clear_profile_derived_db_caches(profile_id: int) -> None:
             if table in existing:
                 conn.execute(f"DELETE FROM {table} WHERE profile_id=?", (profile_id,))
         if "app_settings" in existing:
-            conn.execute("DELETE FROM app_settings WHERE key LIKE ?", (f"port_check:{profile_id}:%",))
+            conn.execute("DELETE FROM app_settings WHERE key LIKE ? OR key=?", (f"port_check:{profile_id}:%", f"rtorrent_facts:{profile_id}"))
 
 
 def clear_profile_connection_runtime(profile_id: int) -> None:
@@ -401,8 +395,9 @@ def clear_profile_connection_runtime(profile_id: int) -> None:
     except Exception:
         pass
     try:
-        from . import connection_diagnostics
+        from . import connection_diagnostics, prometheus_metrics
         connection_diagnostics.clear_profile(profile_id)
+        prometheus_metrics.clear_profile(profile_id)
     except Exception:
         pass
 
@@ -414,7 +409,7 @@ def update_profile(profile_id: int, data: dict, user_id: int | None = None):
     with connect() as conn:
         row = conn.execute("SELECT * FROM rtorrent_profiles WHERE id=?", (profile_id,)).fetchone()
         if not row or not auth.can_write_profile(profile_id, user_id):
-            raise ValueError("Profil nie istnieje")
+            raise ValueError("Profile does not exist")
         # Note: Partial profile edits preserve scheduler settings so rTorrent connection forms cannot overwrite Job scheduling values.
         values = _profile_values({**dict(row), **(data or {})})
         connection_changed = (
@@ -465,7 +460,7 @@ def activate_profile(profile_id: int, user_id: int | None = None):
     with connect() as conn:
         row = conn.execute("SELECT id FROM rtorrent_profiles WHERE id=?", (profile_id,)).fetchone()
         if not row or not auth.can_access_profile(profile_id, user_id):
-            raise ValueError("Profil nie istnieje")
+            raise ValueError("Profile does not exist")
         conn.execute(
             "UPDATE user_preferences SET active_rtorrent_id=?, updated_at=? WHERE user_id=?",
             (profile_id, utcnow(), user_id),
@@ -962,12 +957,6 @@ def save_preferences(data: dict, user_id: int | None = None, profile_id: int | N
     easter_egg_enabled = data.get("easter_egg_enabled")
     easter_egg_loading_image_url = data.get("easter_egg_loading_image_url")
     easter_egg_click_image_url = data.get("easter_egg_click_image_url")
-    disk_monitor_paths_json = data.get("disk_monitor_paths_json")
-    storage_roots_json = data.get("storage_roots_json")
-    disk_monitor_mode = data.get("disk_monitor_mode")
-    disk_monitor_selected_path = data.get("disk_monitor_selected_path")
-    disk_monitor_stop_enabled = data.get("disk_monitor_stop_enabled")
-    disk_monitor_stop_threshold = data.get("disk_monitor_stop_threshold")
     interface_scale = data.get("interface_scale")
     torrent_list_font_size = data.get("torrent_list_font_size")
     compact_torrent_list_enabled = data.get("compact_torrent_list_enabled")

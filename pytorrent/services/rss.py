@@ -1,15 +1,17 @@
 from __future__ import annotations
+import logging
 import re
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
-from typing import Iterable
 
 from ..db import connect, default_user_id, utcnow
 from . import auth, rtorrent
 from .safe_http import fetch_public
 from .workers import enqueue
+
+LOGGER = logging.getLogger(__name__)
 
 RSS_FETCH_LIMIT = 2_000_000
 
@@ -17,10 +19,24 @@ RSS_FETCH_LIMIT = 2_000_000
 def _parse_dt(value: str | None) -> datetime | None:
     if not value:
         return None
-    try:
-        return parsedate_to_datetime(value).astimezone(timezone.utc)
-    except Exception:
-        return None
+    text = value.strip()
+    for parse in (parsedate_to_datetime, lambda item: datetime.fromisoformat(item.replace("Z", "+00:00"))):
+        try:
+            parsed = parse(text)
+        except (TypeError, ValueError, IndexError):
+            continue
+        # A date without a zone is taken as UTC, not as the time zone of this machine.
+        return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+    return None
+
+
+ATOM = "{http://www.w3.org/2005/Atom}"
+
+
+def _atom_link(item: ET.Element) -> str:
+    """Return the download of an Atom entry, or its page when there is no download."""
+    links = {str(node.get("rel") or "alternate"): str(node.get("href") or "") for node in reversed(item.findall(f"{ATOM}link"))}
+    return links.get("enclosure") or links.get("alternate") or next((href for href in links.values() if href), "")
 
 
 def _item_size(item: ET.Element) -> int:
@@ -44,27 +60,29 @@ def _item_category(item: ET.Element) -> str:
 
 
 def parse_feed(raw: bytes) -> list[dict]:
+    if b"<!ENTITY" in raw:
+        # Nested entities can expand a small feed to gigabytes. Real feeds do not declare any.
+        raise ValueError("The feed declares XML entities, which is not supported")
     root = ET.fromstring(raw)
     items = root.findall(".//item")
     if not items and root.tag.lower().endswith("feed"):
-        items = root.findall("{http://www.w3.org/2005/Atom}entry")
+        items = root.findall(f"{ATOM}entry")
     parsed: list[dict] = []
     for item in items[:200]:
-        title = item.findtext("title") or item.findtext("{http://www.w3.org/2005/Atom}title") or ""
+        title = item.findtext("title") or item.findtext(f"{ATOM}title") or ""
         link = item.findtext("link") or ""
-        atom_link = item.find("{http://www.w3.org/2005/Atom}link")
-        if atom_link is not None and atom_link.get("href"):
-            link = atom_link.get("href") or link
+        link = _atom_link(item) or link
         enc = item.find("enclosure")
         if enc is not None and enc.get("url"):
             link = enc.get("url") or link
-        pub_date = item.findtext("pubDate") or item.findtext("updated") or item.findtext("{http://www.w3.org/2005/Atom}updated")
+        pub_date = item.findtext("pubDate") or item.findtext("updated") or item.findtext(f"{ATOM}published") or item.findtext(f"{ATOM}updated")
+        published = _parse_dt(pub_date)
         parsed.append({
             "title": title.strip(),
             "link": str(link or "").strip(),
             "size": _item_size(item),
             "category": _item_category(item),
-            "published_at": _parse_dt(pub_date).isoformat(timespec="seconds") if _parse_dt(pub_date) else None,
+            "published_at": published.isoformat(timespec="seconds") if published else None,
         })
     return parsed
 
@@ -88,7 +106,8 @@ def _season_episode(title: str) -> tuple[int | None, int | None]:
 
 def matches_rule(rule: dict, item: dict) -> tuple[bool, str]:
     title = str(item.get("title") or "")
-    haystack = " ".join([title, str(item.get("category") or "")])
+    # The title comes from outside; a shorter text limits what a slow pattern can cost.
+    haystack = " ".join([title, str(item.get("category") or "")])[:500]
     pattern = str(rule.get("pattern") or ".*")
     exclude = str(rule.get("exclude_pattern") or "").strip()
     try:
@@ -135,6 +154,26 @@ def _log(profile_id: int, feed_id: int | None, rule_id: int | None, item: dict, 
             return None
 
 
+def _seen_before(profile_id: int, rule_id: int, item: dict, interval_minutes: int) -> bool:
+    """Return True when this item needs no attempt now, because earlier ones did not work.
+
+    Every check sees the whole feed again. An item that cannot be added is tried
+    less and less often, at most once a day in the end.
+    """
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n, MAX(created_at) AS last_at, MAX(status='skipped') AS skipped FROM rss_history WHERE profile_id=? AND rule_id=? AND title IS ? AND link IS ? AND status IN ('failed','skipped')",
+            (profile_id, rule_id, item.get("title"), item.get("link")),
+        ).fetchone()
+    if not row["n"]:
+        return False
+    if row["skipped"]:
+        return True
+    wait = min(24 * 60, interval_minutes * 2 ** min(int(row["n"]) - 1, 10))
+    # One minute less, so an item is not left for the next check by a few seconds.
+    return str(row["last_at"] or "") > (datetime.now(timezone.utc) - timedelta(minutes=wait - 1)).isoformat(timespec="seconds")
+
+
 def _set_history_job(history_id: int, job_id: str) -> None:
     # Note: The history row is linked after enqueue succeeds without changing its pre-enqueue reservation status.
     with connect() as conn:
@@ -161,6 +200,7 @@ def check(profile: dict, user_id: int | None = None, only_due: bool = False, sys
         else:
             feeds = conn.execute("SELECT * FROM rss_feeds WHERE profile_id=? AND enabled=1", (profile_id,)).fetchall()
         rules = conn.execute("SELECT * FROM rss_rules WHERE profile_id=? AND enabled=1", (profile_id,)).fetchall()
+    default_path = ""
     queued = 0
     tested = 0
     errors: list[dict] = []
@@ -175,6 +215,8 @@ def check(profile: dict, user_id: int | None = None, only_due: bool = False, sys
                     tested += 1
                     if not matched:
                         continue
+                    if only_due and _seen_before(profile_id, rule["id"], item, interval):
+                        continue
                     link = item.get("link") or ""
                     if not link:
                         _log(profile_id, feed["id"], rule["id"], item, "skipped", "missing link")
@@ -183,9 +225,11 @@ def check(profile: dict, user_id: int | None = None, only_due: bool = False, sys
                     if not history_id:
                         continue
                     try:
+                        if not rule.get("save_path") and not default_path:
+                            default_path = rtorrent.default_download_path(profile)
                         payload = {
                             "uri": link, "start": bool(rule["start"]),
-                            "directory": rule.get("save_path") or rtorrent.default_download_path(profile),
+                            "directory": rule.get("save_path") or default_path,
                             "label": rule.get("label") or "", "source": "rss",
                             "job_context": {"source": "rss", "rss_history_id": history_id, "feed_id": feed.get("id"), "rule_id": rule.get("id"), "title": item.get("title"), "hash_count": 0},
                         }
@@ -248,16 +292,19 @@ def start_scheduler(socketio=None) -> None:
                 with connect() as conn:
                     profiles = conn.execute("SELECT DISTINCT profile_id FROM rss_feeds WHERE enabled=1 AND profile_id IS NOT NULL").fetchall()
                 for row in profiles:
-                    profile_id = int(row["profile_id"])
-                    profile = get_profile_for_system(profile_id)
-                    if profile:
+                    try:
+                        profile = get_profile_for_system(int(row["profile_id"]))
+                        if not profile:
+                            continue
                         # Note: The profile owner labels durable job history but does not authorize background RSS execution.
                         audit_user_id = int(profile.get("user_id") or default_user_id())
                         result = check(profile, user_id=audit_user_id, only_due=True, system_execution=True)
                         if socketio and result.get("queued"):
                             socketio.emit("rss_checked", {"profile_id": profile["id"], **result}, to=f"profile:{profile['id']}")
+                    except Exception as exc:
+                        LOGGER.warning("RSS feeds of profile %s were not checked: %s", row["profile_id"], exc)
             except Exception:
-                pass
+                LOGGER.exception("RSS scheduler failed")
             time.sleep(60)
 
     if socketio:

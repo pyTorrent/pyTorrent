@@ -99,7 +99,7 @@ def passive_snapshot(profile: dict) -> dict[str, Any]:
         "profile": {
             "id": profile_id,
             "name": str(profile.get("name") or f"rTorrent {profile_id}"),
-            "scgi_url": str(profile.get("scgi_url") or ""),
+            "scgi_url": str((auth.public_profile(profile) or {}).get("scgi_url") or ""),
             "remote": bool(profile.get("is_remote")),
         },
         "scgi": observed,
@@ -145,6 +145,9 @@ def run_active_scgi_probe(profile: dict) -> dict[str, Any]:
             "total_ms": duration_ms,
             "error": str(exc),
         }
+    for key in ("url", "host", "port", "path"):
+        # The address is shown from the profile, and only to those who may see it.
+        probe.pop(key, None)
     probe["measured_at_epoch"] = time.time()
     with _LOCK:
         _state(profile_id)["last_probe"] = dict(probe)

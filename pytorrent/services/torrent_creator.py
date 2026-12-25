@@ -5,30 +5,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .torrent_meta import bencode
+
 DEFAULT_PIECE_KIB = 256
 MIN_PIECE_KIB = 16
 MAX_PIECE_KIB = 16384
-
-
-def _bencode(value: Any) -> bytes:
-    if isinstance(value, bool):
-        value = int(value)
-    if isinstance(value, int):
-        return b"i" + str(value).encode("ascii") + b"e"
-    if isinstance(value, bytes):
-        return str(len(value)).encode("ascii") + b":" + value
-    if isinstance(value, str):
-        raw = value.encode("utf-8")
-        return str(len(raw)).encode("ascii") + b":" + raw
-    if isinstance(value, (list, tuple)):
-        return b"l" + b"".join(_bencode(item) for item in value) + b"e"
-    if isinstance(value, dict):
-        items = []
-        for key in sorted(value.keys(), key=lambda k: k.encode("utf-8") if isinstance(k, str) else bytes(k)):
-            bkey = key.encode("utf-8") if isinstance(key, str) else bytes(key)
-            items.append(_bencode(bkey) + _bencode(value[key]))
-        return b"d" + b"".join(items) + b"e"
-    raise TypeError(f"Unsupported bencode value: {type(value)!r}")
 
 
 def _clean_tracker_lines(raw: str) -> list[str]:
@@ -81,17 +62,22 @@ def _iter_files(source: Path) -> list[tuple[Path, list[str], int]]:
 def _piece_hashes(files: list[tuple[Path, list[str], int]], piece_size: int) -> bytes:
     pieces = bytearray()
     buffer = bytearray()
-    for full, _parts, _size in files:
+    for full, _parts, size in files:
+        read = 0
         with full.open("rb") as handle:
             while True:
                 chunk = handle.read(max(64 * 1024, min(piece_size, 1024 * 1024)))
                 if not chunk:
                     break
+                read += len(chunk)
                 buffer.extend(chunk)
                 while len(buffer) >= piece_size:
                     piece = bytes(buffer[:piece_size])
                     del buffer[:piece_size]
                     pieces.extend(hashlib.sha1(piece).digest())
+        if read != size:
+            # The hashes would not fit the size that the torrent announces.
+            raise ValueError(f"{full.name} changed while it was read. Try again when nothing writes to it.")
     if buffer:
         pieces.extend(hashlib.sha1(bytes(buffer)).digest())
     return bytes(pieces)
@@ -139,8 +125,8 @@ def build_torrent(
     if comment:
         meta["comment"] = str(comment).strip()
 
-    data = _bencode(meta)
-    info_hash = hashlib.sha1(_bencode(info)).hexdigest().upper()
+    data = bencode(meta)
+    info_hash = hashlib.sha1(bencode(info)).hexdigest().upper()
     return {
         "data": data,
         "filename": f"{path.name}.torrent",

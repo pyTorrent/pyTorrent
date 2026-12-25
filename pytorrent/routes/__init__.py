@@ -11,6 +11,7 @@ API_ROUTE_MODULES = (
     "backup",
     "operation_logs",
     "planner",
+    "alerts",
 )
 
 

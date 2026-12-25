@@ -56,4 +56,12 @@ if echo "$RTORRENT_VERSION" | grep -Eq '0\.1[0-9]\.|0\.16\.'; then
     fi
 fi
 
+# rTorrent 0.16.18 renamed the port commands and later versions refuse to start with the old names.
+RTORRENT_NUMBER="$(echo "$RTORRENT_VERSION" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)"
+if [[ -n "$RTORRENT_NUMBER" && "$(printf '%s\n' "$RTORRENT_NUMBER" 0.16.18 | sort -V | head -n1)" == "0.16.18" ]]; then
+    sed -i -e 's/^network\.port_range\.set/network.listen.port.range.set/' \
+        -e 's/^network\.port_random\.set/network.listen.port.random.set/' \
+        -e 's/^schedule2 /schedule /' /config/rtorrent.rc
+fi
+
 run_as_rtorrent_user "$@"

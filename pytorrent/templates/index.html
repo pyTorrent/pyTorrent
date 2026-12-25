@@ -133,7 +133,10 @@
       </div>
       <div class="toolbar-right">
         <input id="searchBox" class="form-control form-control-sm search"
-          placeholder="Search torrents by name, hash, label, path..."><span id="mobileSpeedStats"
+          placeholder="Search, or label:linux size:&gt;10gb"><button id="searchHelpBtn"
+          class="btn btn-xs btn-outline-secondary nav-btn search-help-btn" type="button"
+          title="Search filters and shortcuts" aria-label="Search filters and shortcuts"><i
+            class="fa-solid fa-question"></i></button><span id="mobileSpeedStats"
           class="mobile-speed-stats" aria-label="Current transfer speed"><span><i class="fa-solid fa-down-long"></i> <b
               id="mobileSpeedDl">0 B/s</b></span><span><i class="fa-solid fa-up-long"></i> <b id="mobileSpeedUl">0
               B/s</b></span></span>
@@ -181,6 +184,8 @@
       </div>
     </header>
 
+    <div id="rtorrentActivity" class="rtorrent-activity d-none" role="status"></div>
+
     <main class="main-grid">
       <aside class="sidebar border-end">
         <div class="sidebar-section-label"><i class="fa-solid fa-layer-group"></i> States</div>
@@ -209,9 +214,13 @@
         <hr>
         <div class="small text-muted px-2 mb-1">Shortcuts</div>
         <button id="shortcutToggle" class="sidebar-collapse-toggle" type="button" aria-expanded="false"><span><i
-              class="fa-solid fa-chevron-down"></i> Show shortcuts</span><span>11</span></button>
+              class="fa-solid fa-chevron-down"></i> Show shortcuts</span><span>15</span></button>
         <div id="shortcutList" class="sidebar-collapsible is-collapsed">
           <!-- Note: Keyboard shortcut help is collapsed by default and persisted with the profile sidebar preferences. -->
+          <div class="shortcut">Ctrl+K — quick search and actions</div>
+          <div class="shortcut">/ — search box</div>
+          <div class="shortcut">Arrows — move, with Shift select more</div>
+          <div class="shortcut">? — help for shortcuts and search</div>
           <div class="shortcut">Ctrl+A — select visible</div>
           <div class="shortcut">Ctrl+I — invert visible</div>
           <div class="shortcut">Space — start</div>
@@ -227,7 +236,7 @@
       </aside>
 
       <section class="content">
-        <div id="bulkBar" class="bulk-bar d-none"><span><b id="bulkSelectedCount">0</b> selected</span><button
+        <div id="bulkBar" class="bulk-bar d-none"><span><b id="bulkSelectedCount">0</b> selected <small id="bulkSelectedInfo" class="text-muted"></small></span><button
             class="btn btn-xs btn-outline-primary" data-bs-toggle="modal" data-bs-target="#labelModal"><i
               class="fa-solid fa-tag"></i> Label</button><button class="btn btn-xs btn-outline-primary"
             data-bs-toggle="modal" data-bs-target="#ratioAssignModal"><i class="fa-solid fa-scale-balanced"></i>
@@ -369,7 +378,9 @@
             id="statClock">--:--:--</b></span>
       </div>
       <a class="status-docs" data-footer-item="docs" href="/docs" target="_blank" rel="noopener"><i
-          class="fa-solid fa-book"></i> Docs API</a>
+          class="fa-solid fa-book"></i><span class="status-docs-label"> Docs API</span></a>
+      <button id="footerToggle" class="footer-toggle" type="button" title="Show all status" aria-label="Show all status"
+        aria-expanded="false"><i class="fa-solid fa-chevron-up"></i></button>
     </footer>
     <section id="systemUsageExpandedPanel" class="system-usage-expanded d-none"
       aria-label="Expanded CPU, RAM and load average charts" aria-hidden="true">
@@ -413,6 +424,7 @@
     <button data-bs-toggle="modal" data-bs-target="#labelModal"><i class="fa-solid fa-tag"></i> Set label...</button>
     <button data-bs-toggle="modal" data-bs-target="#ratioAssignModal"><i class="fa-solid fa-scale-balanced"></i> Set
       ratio group...</button>
+    <button id="smartStartNextCtx"><i class="fa-solid fa-angles-up"></i> Start next in Smart Queue</button>
     <button id="smartExcludeCtx"><i class="fa-solid fa-ban"></i> Exclude from Smart Queue</button>
     <button data-download-torrent="1"><i class="fa-solid fa-file-arrow-down"></i> Download .torrent</button>
     <hr>
@@ -573,8 +585,10 @@
         </div>
         <div class="modal-body">
           <p><b id="removeCount">0</b> selected torrents will be removed.</p>
+          <div id="removeSummary"></div>
           <div class="form-check form-switch"><input id="removeData" class="form-check-input" type="checkbox"
-              checked><label class="form-check-label" for="removeData">Remove with data</label></div>
+              checked><label class="form-check-label" for="removeData">Remove with data <span
+                id="removeDataSize" class="text-muted"></span></label></div>
         </div>
         <div class="modal-footer"><button class="btn btn-outline-secondary" data-bs-dismiss="modal"><i
               class="fa-solid fa-xmark"></i> Cancel</button><button id="confirmRemoveBtn" class="btn btn-danger"><i
@@ -1558,10 +1572,7 @@
                         Default: 300 seconds.</small></label><label class="form-field"><span>Heavy timeout
                         seconds</span><input id="jobHeavyTimeout" class="form-control form-control-sm" type="number"
                         min="300" max="172800" value="7200"><small>Watchdog timeout for move/remove/add jobs. Default:
-                        7200 seconds.</small></label><label class="form-field"><span>Pending timeout
-                        seconds</span><input id="jobPendingTimeout" class="form-control form-control-sm" type="number"
-                        min="60" max="86400" value="900"><small>Pending jobs older than this are resubmitted if no
-                        worker is currently handling them. Default: 900 seconds.</small></label></div>
+                        7200 seconds.</small></label></div>
                   <div class="job-settings-actions mt-3"><button id="saveJobSettingsBtn"
                       class="btn btn-sm btn-primary"><i class="fa-solid fa-floppy-disk"></i> Save job
                       settings</button><button id="reloadJobSettingsBtn" class="btn btn-sm btn-outline-secondary"><i
@@ -1643,6 +1654,7 @@
                               <option value="torrent_added">Torrent added</option>
                               <option value="torrent_removed">Torrent removed</option>
                               <option value="torrent_completed">Torrent completed</option>
+                              <option value="torrent_error">Torrent error</option>
                               <option value="job_queued">Job queued</option>
                               <option value="job_started">Job started</option>
                               <option value="job_done">Job done</option>
@@ -1838,6 +1850,9 @@
                 <div class="column-manager-tabs mb-3">
                   <ul class="nav nav-pills" role="tablist">
                     <li class="nav-item"><button class="nav-link active" data-bs-toggle="pill"
+                        data-bs-target="#smartPane-queue" type="button" role="tab"><i
+                          class="fa-solid fa-list-ol"></i> Queue</button></li>
+                    <li class="nav-item"><button class="nav-link" data-bs-toggle="pill"
                         data-bs-target="#smartPane-settings" type="button" role="tab"><i
                           class="fa-solid fa-sliders"></i> Settings</button></li>
                     <li class="nav-item"><button class="nav-link" data-bs-toggle="pill" data-bs-target="#smartPane-logs"
@@ -1848,7 +1863,20 @@
                   </ul>
                 </div>
                 <div class="tab-content">
-                  <div id="smartPane-settings" class="tab-pane fade show active" role="tabpanel">
+                  <div id="smartPane-queue" class="tab-pane fade show active" role="tabpanel">
+                    <div class="surface-section smart-panel">
+                      <div class="smart-header">
+                        <div>
+                          <div class="section-title mb-1"><i class="fa-solid fa-shuffle"></i> Smart Queue</div>
+                          <div id="smartQueueState" class="small text-muted" aria-live="polite"></div>
+                        </div>
+                        <div class="smart-header-actions"><button id="smartCheckBtn"
+                            class="btn btn-sm btn-outline-success"><i class="fa-solid fa-play"></i> Check now</button></div>
+                      </div>
+                      <div id="smartQueueLists" class="smart-queue-lists"></div>
+                    </div>
+                  </div>
+                  <div id="smartPane-settings" class="tab-pane fade" role="tabpanel">
                     <div class="surface-section smart-panel">
                       <div class="smart-header">
                         <div>
@@ -1856,9 +1884,7 @@
                           <div class="small text-muted">Automatic queue balancing for slow or stalled downloads.</div>
                         </div>
                         <div class="smart-header-actions"><button id="smartSaveBtn" class="btn btn-sm btn-primary"><i
-                              class="fa-solid fa-floppy-disk"></i> Save</button><button id="smartCheckBtn"
-                            class="btn btn-sm btn-outline-success"><i class="fa-solid fa-play"></i> Check now</button></div>
-                        <!-- UI note: Smart Queue keeps Save primary, uses outline success for the live check, and keeps dry-run neutral because it is read-only. -->
+                              class="fa-solid fa-floppy-disk"></i> Save</button></div>
                       </div>
                       <!-- Note: Smart Queue copy transfers configuration only; stalled timers, exclusions, grace state and history remain local. -->
                       <div class="view-preferences-note"><i class="fa-solid fa-circle-info"></i><span>Shared profile configuration. Smart Queue settings affect every user of the active profile; runtime state, exclusions and history are not copied.</span><button class="btn btn-sm btn-outline-primary d-none" type="button" data-profile-copy-scope="smart_queue" data-profile-copy-label="Smart Queue settings"><i class="fa-solid fa-copy"></i> Copy shared settings</button></div>
@@ -1938,7 +1964,10 @@
                               min="1" value="50"><small>Maximum stops per pass when immediate active-limit enforcement is disabled; otherwise this limits stalled replacements.</small></label><label class="smart-input-field"><span>Start grace
                               seconds</span><input id="smartStartGrace" class="form-control form-control-sm"
                               type="number" min="0" value="900"><small>Newly queue-started torrents are protected from
-                              stalled cleanup during this warm-up.</small></label><label
+                              stalled cleanup during this warm-up.</small></label><label class="smart-input-field"><span>Retry stalled after
+                              minutes</span><input id="smartStalledRetry" class="form-control form-control-sm"
+                              type="number" min="0" value="720"><small>Torrents stopped as stalled get another try after this
+                              time when a slot is free. 0 disables it.</small></label><label
                             class="smart-input-field"><span>Min speed KiB/s</span><input id="smartMinSpeed"
                               class="form-control form-control-sm" type="number" min="0" value="1"></label><label
                             class="smart-input-field"><span>Min seeds</span><input id="smartMinSeeds"
@@ -2127,6 +2156,7 @@
                               <option>Post-check</option>
                               <option>Stopped</option>
                               <option>Checking</option>
+                              <option>Error</option>
                             </select><input id="autoCondText" data-auto-cond="path_contains" class="form-control"
                               placeholder="Path text"><button id="automationAddConditionBtn"
                               class="btn btn-sm btn-outline-primary" type="button"><i class="fa-solid fa-plus"></i> Add
@@ -2233,6 +2263,8 @@
                     compatibility status.</div>
                   <!-- Note: Saved override values are portable, but the source daemon baseline is never reused on the target profile. -->
                   <div class="view-preferences-note"><i class="fa-solid fa-circle-info"></i><span>Shared profile configuration. Saved rTorrent overrides affect every user of the active profile; copying preserves the target daemon's reference baseline and does not apply values immediately.</span><button class="btn btn-sm btn-outline-primary d-none" type="button" data-profile-copy-scope="rtorrent_config" data-profile-copy-label="rTorrent config overrides"><i class="fa-solid fa-copy"></i> Copy shared settings</button></div>
+                  <div class="section-title"><i class="fa-solid fa-wand-magic-sparkles"></i> Suggested configurations</div>
+                  <div id="rtTuningManager" class="mb-3"></div>
                   <div class="alert alert-secondary py-2 small rt-config-note">Reference value is kept from the first
                     override save. Later saves add or clear differences without replacing the original reference.</div>
                   <div class="rt-config-toolbar"><span id="rtConfigChangedCount" class="badge text-bg-secondary">No
@@ -2370,23 +2402,29 @@
                 class="fa-solid fa-calendar"></i> 30d</button><button
               class="btn btn-sm btn-outline-secondary traffic-range" data-range="90d"><i
                 class="fa-solid fa-calendar"></i> 90d</button>
-            <div class="btn-group btn-group-sm ms-auto" role="group" aria-label="Traffic chart display mode"><button
-                class="btn btn-primary traffic-chart-mode" type="button" data-mode="line" aria-pressed="true"><i
-                  class="fa-solid fa-chart-line"></i> Line</button><button
-                class="btn btn-outline-secondary traffic-chart-mode" type="button" data-mode="bar"
-                aria-pressed="false"><i class="fa-solid fa-chart-column"></i> Bars</button></div>
+            <div class="traffic-style"><select id="trafficChartMode" class="form-select form-select-sm" aria-label="Chart style">
+                <option value="line">Line</option>
+                <option value="smooth">Smooth</option>
+                <option value="step">Steps</option>
+                <option value="mirror">Mirrored</option>
+                <option value="bar">Bars</option>
+              </select><select id="trafficChartColors" class="form-select form-select-sm" aria-label="Chart colors">
+                <option value="blue-green">Blue and green</option>
+                <option value="blue-orange">Blue and orange</option>
+                <option value="violet-teal">Violet and teal</option>
+              </select></div>
           </div>
           <div class="tab-content preference-tab-content">
             <div class="tab-pane fade show active" id="trafficSpeedPane" role="tabpanel">
               <div class="history-card">
-                <div class="history-title">Speed trend</div><canvas id="trafficSpeedChart"
-                  class="traffic-chart traffic-chart-line"></canvas>
+                <div id="trafficSpeedLegend" class="traffic-legend"></div><canvas id="trafficSpeedChart"
+                  class="traffic-chart" tabindex="0" role="img"></canvas>
               </div>
             </div>
             <div class="tab-pane fade" id="trafficTransferPane" role="tabpanel">
               <div class="history-card">
-                <div class="history-title">Transferred data</div><canvas id="trafficHistoryChart"
-                  class="traffic-chart traffic-chart-line"></canvas>
+                <div id="trafficTransferLegend" class="traffic-legend"></div><canvas id="trafficHistoryChart"
+                  class="traffic-chart" tabindex="0" role="img"></canvas>
               </div>
             </div>
           </div>

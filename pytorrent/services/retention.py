@@ -38,6 +38,7 @@ def cleanup(force: bool = False) -> dict[str, int]:
             # Note: Automation history follows Smart Queue retention; rules and rule state are never deleted here.
             "automation_history": ("created_at", SMART_QUEUE_HISTORY_RETENTION_DAYS),
             "jobs": ("updated_at", JOBS_RETENTION_DAYS),
+            "ratio_history": ("created_at", JOBS_RETENTION_DAYS),
             "logs": ("created_at", LOG_RETENTION_DAYS),
         }
         for table, (column, days) in targets.items():
@@ -52,4 +53,10 @@ def cleanup(force: bool = False) -> dict[str, int]:
                 cur = conn.execute(f"DELETE FROM {table} WHERE {column} < ?", (_cutoff(days),))
             removed = int(cur.rowcount or 0)
             deleted[table] = removed + (traffic_compacted if table == "traffic_history" else 0)
+        if _table_exists(conn, "rss_history"):
+            # What was added is remembered longer, because an item may stay in its feed for months.
+            deleted["rss_history"] = int(conn.execute(
+                "DELETE FROM rss_history WHERE created_at < CASE WHEN status IN ('queued','added') THEN ? ELSE ? END",
+                (_cutoff(max(365, JOBS_RETENTION_DAYS)), _cutoff(JOBS_RETENTION_DAYS)),
+            ).rowcount or 0)
     return deleted

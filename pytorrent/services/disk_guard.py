@@ -3,7 +3,7 @@ from typing import Any
 from . import download_planner
 
 
-def check(profile: dict, force: bool = False) -> dict[str, Any]:
+def check(profile: dict) -> dict[str, Any]:
     """Compatibility check for disk protection.
 
     Disk protection is now configured in Download Planner. The planner performs
@@ -17,12 +17,14 @@ def check(profile: dict, force: bool = False) -> dict[str, Any]:
     enabled = bool(settings.get("enabled") and settings.get("auto_pause_disk_enabled"))
     if not enabled:
         return {"ok": True, "enabled": False, "profile_id": profile_id}
-    usage = download_planner.disk_usage(profile, int(settings.get("user_id") or 0) or None) or {}
+    usage = download_planner.disk_usage(profile, system_execution=True) or {}
     threshold = max(1, min(100, int(settings.get("auto_pause_disk_percent") or 95)))
     percent = float(usage.get("percent") or 0)
-    triggered = bool(usage.get("ok") and percent >= threshold)
+    # An unknown value does not block a start, but the result says that nothing was protected.
+    known = bool(usage.get("ok"))
+    triggered = known and percent >= threshold
     return {
-        "ok": True,
+        "ok": known,
         "enabled": True,
         "profile_id": profile_id,
         "triggered": triggered,
@@ -31,7 +33,7 @@ def check(profile: dict, force: bool = False) -> dict[str, Any]:
 
 
 def assert_can_start_download(profile: dict) -> None:
-    result = check(profile, force=True)
+    result = check(profile)
     if result.get("enabled") and result.get("triggered"):
         rule = (result.get("rules") or [{}])[0]
         raise RuntimeError(

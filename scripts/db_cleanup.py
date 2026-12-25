@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-import shutil
+"""Drop columns and indexes that older pyTorrent versions left in the database. Stop pyTorrent first.
+
+Usage: python scripts/db_cleanup.py [database]
+"""
+import os
 import sqlite3
+import sys
 from datetime import datetime
 from pathlib import Path
 
-DB_PATH = Path("/opt/pyTorrent/data/pytorrent.sqlite3")
+DB_PATH = Path(sys.argv[1] if len(sys.argv) > 1 else os.getenv("PYTORRENT_DB_PATH") or Path(__file__).resolve().parents[1] / "data" / "pytorrent.sqlite3")
 
 DROP_COLUMNS = {
     "rss_feeds": [
@@ -163,9 +168,11 @@ def main() -> None:
     print(f"Database: {DB_PATH}")
     print(f"Backup:   {backup_path}")
 
-    shutil.copy2(DB_PATH, backup_path)
-
     conn = sqlite3.connect(DB_PATH)
+    # A copy of the file alone would miss everything that is still in the write-ahead log.
+    with sqlite3.connect(backup_path) as copy:
+        conn.backup(copy)
+    copy.close()
     conn.row_factory = sqlite3.Row
 
     try:

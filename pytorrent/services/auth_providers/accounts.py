@@ -64,9 +64,19 @@ def _sync_auto_created_user(conn, user: dict[str, Any], now: str, identity: Exte
     if user.get("external_auth_provider") != identity.provider:
         return
     user_id = int(user["id"])
-    conn.execute("UPDATE users SET role=?, updated_at=? WHERE id=?", (role, now, user_id))
+    if user.get("role") != role:
+        conn.execute("UPDATE users SET role=?, updated_at=? WHERE id=?", (role, now, user_id))
+    # This runs on every request, so the database is written only when something differs.
+    current = {
+        (int(row["profile_id"]), row["access_level"])
+        for row in conn.execute("SELECT profile_id, access_level FROM user_profile_permissions WHERE user_id=?", (user_id,)).fetchall()
+    }
     if role == "admin" or permission == "none":
+        if not current:
+            return
         conn.execute("DELETE FROM user_profile_permissions WHERE user_id=?", (user_id,))
+        return
+    if (0, permission) in current:
         return
     conn.execute(
         """INSERT OR REPLACE INTO user_profile_permissions
@@ -106,11 +116,12 @@ def resolve_account(
             user = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
     if user:
         user_id = int(user["id"])
-        conn.execute(
-            """UPDATE users SET email=COALESCE(NULLIF(email,''),?),
-               display_name=COALESCE(NULLIF(display_name,''),?), updated_at=? WHERE id=?""",
-            (identity.email, identity.display_name, now, user_id),
-        )
+        if (identity.email and not user.get("email")) or (identity.display_name and not user.get("display_name")):
+            conn.execute(
+                """UPDATE users SET email=COALESCE(NULLIF(email,''),?),
+                   display_name=COALESCE(NULLIF(display_name,''),?), updated_at=? WHERE id=?""",
+                (identity.email, identity.display_name, now, user_id),
+            )
         user = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
         if user:
             _sync_auto_created_user(conn, user, now, identity, auto_create=auto_create, role=role, permission=permission)

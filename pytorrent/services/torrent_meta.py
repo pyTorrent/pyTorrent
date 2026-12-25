@@ -47,6 +47,9 @@ class BencodeReader:
         if colon < 0:
             raise BencodeError("Invalid byte string length")
         length = int(self.data[self.pos:colon])
+        if length < 0:
+            # Going back in the data would never end.
+            raise BencodeError("Invalid byte string length")
         self.pos = colon + 1
         end = self.pos + length
         if end > len(self.data):
@@ -79,11 +82,12 @@ class BencodeReader:
 
 def bencode(value: Any) -> bytes:
     if isinstance(value, int):
-        return b"i" + str(value).encode("ascii") + b"e"
+        return b"i" + str(int(value)).encode("ascii") + b"e"
     if isinstance(value, bytes):
         return str(len(value)).encode("ascii") + b":" + value
     if isinstance(value, str):
-        raw = value.encode("utf-8")
+        # File names that are not UTF-8 come from the file system with surrogates and keep their bytes.
+        raw = value.encode("utf-8", "surrogateescape")
         return str(len(raw)).encode("ascii") + b":" + raw
     if isinstance(value, list):
         return b"l" + b"".join(bencode(item) for item in value) + b"e"
@@ -105,7 +109,10 @@ def _text(value: Any) -> str:
 
 def parse_torrent(data: bytes) -> dict:
     # Note: The parser is dependency-free so .torrent preview works in offline installations.
-    root = BencodeReader(data).parse()
+    try:
+        root = BencodeReader(data).parse()
+    except RecursionError:
+        raise BencodeError("The torrent file is nested too deeply") from None
     if not isinstance(root, dict) or b"info" not in root:
         raise BencodeError("Missing torrent info dictionary")
     info = root[b"info"]

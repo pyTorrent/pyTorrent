@@ -11,13 +11,9 @@ import urllib.parse
 import socket
 import json
 import psutil
-import zipfile
-import tempfile
-import queue
-import threading
 from pathlib import Path
 from urllib.parse import quote
-from flask import Blueprint, jsonify, request, abort, send_file, redirect, Response, stream_with_context, url_for
+from flask import Blueprint, jsonify, request, abort, send_file, redirect, Response, url_for
 from ..config import DB_PATH, JOBS_RETENTION_DAYS, SMART_QUEUE_HISTORY_RETENTION_DAYS, LOG_RETENTION_DAYS, WORKERS, PYTORRENT_TMP_DIR
 from ..db import connect, utcnow
 from ..services.auth import current_user_id as default_user_id, current_user, list_users, save_user, delete_user, login_user, logout_user, enabled as auth_enabled, require_profile_write, require_admin, is_admin
@@ -320,14 +316,6 @@ def enqueue_bulk_parts(profile: dict, action_name: str, data: dict) -> list[dict
     for job_id, meta in zip(job_ids, metadata):
         jobs.append({"job_id": job_id, **meta})
     return jobs
-
-
-def enqueue_move_bulk_parts(profile: dict, data: dict) -> list[dict]:
-    return enqueue_bulk_parts(profile, "move", data)
-
-
-def enqueue_remove_bulk_parts(profile: dict, data: dict) -> list[dict]:
-    return enqueue_bulk_parts(profile, "remove", data)
 
 
 def _user_disk_status(profile: dict) -> dict:

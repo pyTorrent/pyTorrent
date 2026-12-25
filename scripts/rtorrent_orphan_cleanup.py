@@ -101,6 +101,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Delete reported orphaned files/directories. Refused if any profile/path/mount scan is incomplete.",
     )
+    parser.add_argument(
+        "--allow-empty-profile",
+        action="store_true",
+        help="Allow --delete although a checked profile has no torrents. Without it an empty list counts as a sign of a problem.",
+    )
     return parser.parse_args()
 
 
@@ -121,6 +126,12 @@ def load_profiles(db_path: Path) -> list[dict[str, Any]]:
             "SELECT id, user_id, name, scgi_url, timeout_seconds, is_remote FROM rtorrent_profiles ORDER BY id"
         ).fetchall()
     return [dict(row) for row in rows]
+
+
+def unfinished_jobs(db_path: Path) -> int:
+    # Note: While pyTorrent moves or adds data, files exist that no torrent references yet.
+    with open_database(db_path) as conn:
+        return int(conn.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('pending','running')").fetchone()[0])
 
 
 def remote_payload_path(row: list[Any]) -> str:
@@ -641,6 +652,33 @@ def main() -> int:
     if not orphans:
         print("\nNothing to delete.")
         return 0
+
+    empty = [f"#{profile['id']} {profile['name']}" for profile in profiles if not profile_results[int(profile["id"])]["payloads"]]
+    if empty and not args.allow_empty_profile:
+        print(f"\nERROR: --delete refused because these profiles have no torrents: {', '.join(empty)}.", file=sys.stderr)
+        print("If that is correct, add --allow-empty-profile.", file=sys.stderr)
+        return 3
+
+    # Note: The scan of a large tree takes long. Everything that got a reference since then is kept.
+    try:
+        jobs = unfinished_jobs(db_path)
+        if jobs:
+            raise RuntimeError(f"pyTorrent has {jobs} unfinished job(s) that may be moving or adding data")
+        referenced: list[Path] = []
+        for profile in profiles:
+            payloads, unresolved, default_root, _error = query_profile_payloads(profile)
+            before = len(profile_results[int(profile["id"])]["payloads"])
+            if unresolved or len(payloads) < before // 2:
+                raise RuntimeError(f"the torrent list of #{profile['id']} {profile['name']} changed during the scan")
+            for payload in payloads:
+                referenced.extend(payload_local_candidates(payload["path"], default_root, root, translation_roots))
+    except Exception as exc:
+        print(f"\nERROR: --delete refused: {exc}", file=sys.stderr)
+        return 3
+    kept = [path for path in orphans if any(is_within(item, path) or is_within(path, item) for item in referenced)]
+    for path in kept:
+        print(f"  KEPT    {relative_display(path, root)} (used by a torrent now)")
+    orphans = [path for path in orphans if path not in set(kept)]
 
     # Note: Re-check every shared mounted root immediately before deletion so a disappearing NFS mount cannot expose its mountpoint as local data.
     current_mount_points = {mount.mount_point for mount in read_mount_info(root)}

@@ -1,12 +1,14 @@
 from __future__ import annotations
 import json
+import logging
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from ..db import connect, default_user_id, utcnow
-from . import auth, operation_logs, rtorrent
+from . import alerts, auth, operation_logs, profile_speed_limits, rtorrent
 
+LOGGER = logging.getLogger(__name__)
 PLANNER_STARTUP_DELAY_SECONDS = 60
 _APP_STARTED_AT = time.monotonic()
 
@@ -43,8 +45,12 @@ DEFAULTS = {
 }
 
 _LAST_RUN: dict[int, float] = {}
-_LAST_LIMITS: dict[int, tuple[int, int]] = {}
+_LAST_LIMITS: dict[int, tuple] = {}
+_LAST_DRY_RUN: dict[int, tuple] = {}
+_PAUSE_ENDED_AT: dict[int, float] = {}
+_RTORRENT_PIDS: dict[int, int] = {}
 _HIGH_CPU_SINCE: dict[int, float] = {}
+_PAUSE_REASONS: dict[int, list[str]] = {}
 _PLANNER_CONNECTION_STATUS: dict[int, str] = {}
 _SCHEDULER_STARTED = False
 _SCHEDULER_LOCK = threading.Lock()
@@ -59,6 +65,9 @@ def reset_runtime_state(profile_id: int) -> None:
     _LAST_RUN.pop(profile_id, None)
     _LAST_LIMITS.pop(profile_id, None)
     _HIGH_CPU_SINCE.pop(profile_id, None)
+    _LAST_DRY_RUN.pop(profile_id, None)
+    _PAUSE_ENDED_AT.pop(profile_id, None)
+    _PAUSE_REASONS.pop(profile_id, None)
     _PLANNER_CONNECTION_STATUS.pop(profile_id, None)
 
 
@@ -85,7 +94,11 @@ def _audit_user_id(profile: dict) -> int:
 def _rtorrent_ready(profile: dict) -> tuple[bool, str]:
     """Check rTorrent connectivity before the planner evaluates or applies changes."""
     try:
-        rtorrent.client_for(profile).call("system.client_version")
+        pid = int(rtorrent.client_for(profile).call("system.pid") or 0)
+        if _RTORRENT_PIDS.get(int(profile["id"])) != pid:
+            # A restarted rTorrent starts with the limits from its own configuration.
+            _RTORRENT_PIDS[int(profile["id"])] = pid
+            _LAST_LIMITS.pop(int(profile["id"]), None)
         return True, ""
     except Exception as exc:
         return False, str(exc)
@@ -138,6 +151,7 @@ def _hourly_schedule(value: Any) -> list[dict]:
             continue
         by_hour[hour] = {"hour": hour, "down": _int(item.get("down"), 0), "up": _int(item.get("up"), 0)}
     return [by_hour.get(hour, {"hour": hour, "down": 0, "up": 0}) for hour in range(24)]
+
 
 def _hourly_limit_for(settings: dict, hour: int) -> tuple[int, int] | None:
     if not settings.get("hourly_schedule_enabled"):
@@ -277,6 +291,7 @@ def set_manual_override(profile_id: int, seconds: int) -> dict:
         until = datetime.fromtimestamp(time.time() + seconds, tz=timezone.utc).isoformat()
     with connect() as conn:
         conn.execute("INSERT OR REPLACE INTO app_settings(key,value) VALUES(?,?)", (_override_key(profile_id), until))
+    _LAST_RUN.pop(int(profile_id), None)
     return {"manual_override_until": until, "seconds": seconds}
 
 
@@ -325,23 +340,22 @@ def _profile_label(settings: dict) -> str:
 
 
 def _next_boundary(now: datetime, settings: dict) -> str:
-    candidates: list[datetime] = []
-    for hour in range(24):
-        if settings.get("hourly_schedule_enabled"):
-            dt = now.replace(hour=hour, minute=0, second=0, microsecond=0)
-            if dt <= now:
-                dt = dt + __import__("datetime").timedelta(days=1)
-            candidates.append(dt)
-    for key in ("night_start", "night_end", "quiet_start", "quiet_end"):
-        value = settings.get(key)
-        if not value:
-            continue
-        minute = _time_minutes(str(value), "00:00")
-        dt = now.replace(hour=minute // 60, minute=minute % 60, second=0, microsecond=0)
-        if dt <= now:
-            dt = dt.replace(day=dt.day) + __import__("datetime").timedelta(days=1)
-        candidates.append(dt)
+    """Return when the plan can change next because of the time of day."""
+    minutes: set[int] = set()
+    if settings.get("hourly_schedule_enabled"):
+        minutes.update(hour * 60 for hour in range(24))
+    elif (settings["weekday_down"], settings["weekday_up"]) != (settings["weekend_down"], settings["weekend_up"]):
+        minutes.add(0)
+    if settings.get("night_only_enabled"):
+        minutes.update(_time_minutes(settings[key], DEFAULTS[key]) for key in ("night_start", "night_end"))
+    if settings.get("quiet_hours_enabled"):
+        minutes.update(_time_minutes(settings[key], DEFAULTS[key]) for key in ("quiet_start", "quiet_end"))
+    candidates = []
+    for minute in minutes:
+        at = now.replace(hour=minute // 60, minute=minute % 60, second=0, microsecond=0)
+        candidates.append(at if at > now else at + timedelta(days=1))
     return min(candidates).isoformat() if candidates else ""
+
 
 def get_settings(profile_id: int, user_id: int | None = None, system_execution: bool = False) -> dict:
     """Return shared planner settings with legacy fallback under the caller's scope."""
@@ -374,9 +388,8 @@ def get_settings(profile_id: int, user_id: int | None = None, system_execution: 
         "owner_name": updated_by_name,
         "updated_at": row.get("updated_at"),
     }
-    runtime_override = _override_until(int(profile_id))
-    if runtime_override:
-        settings["manual_override_until"] = runtime_override
+    # The override is runtime state with its own key; a copy inside the settings could never be cleared.
+    settings["manual_override_until"] = _override_until(int(profile_id))
     return settings
 
 
@@ -384,7 +397,7 @@ def save_settings(profile_id: int, data: dict, user_id: int | None = None) -> di
     user_id = user_id or default_user_id()
     if not auth.can_write_profile(int(profile_id), user_id):
         raise PermissionError("No write access to profile")
-    settings = normalize(data)
+    settings = {**normalize(data), "manual_override_until": ""}
     now = utcnow()
     with connect() as conn:
         conn.execute(
@@ -399,8 +412,10 @@ def save_settings(profile_id: int, data: dict, user_id: int | None = None) -> di
             (profile_id, user_id, json.dumps(settings), now),
         )
     updated_by_name = _user_label(user_id)
+    _LAST_RUN.pop(int(profile_id), None)
     return {
         **settings,
+        "manual_override_until": _override_until(int(profile_id)),
         "profile_id": int(profile_id),
         "updated_by_user_id": int(user_id),
         "updated_by_name": updated_by_name,
@@ -411,16 +426,30 @@ def save_settings(profile_id: int, data: dict, user_id: int | None = None) -> di
 
 
 def _active_downloading_hashes(profile: dict) -> list[str]:
-    rows = rtorrent.list_torrents(profile)
-    hashes: list[str] = []
-    for row in rows:
-        if int(row.get("complete") or 0):
-            continue
-        if int(row.get("state") or 0) and not row.get("paused") and str(row.get("status") or "") != "Queued":
-            h = str(row.get("hash") or "")
-            if h:
-                hashes.append(h)
-    return hashes
+    """Return unfinished torrents that run, or will run as soon as their hash check ends."""
+    from .torrent_cache import torrent_cache
+
+    fresh = torrent_cache.refresh_if_stale(profile, 10)
+    if not fresh.get("ok"):
+        raise RuntimeError(fresh.get("error") or "rTorrent did not return the torrent list")
+    return [
+        str(row["hash"]) for row in torrent_cache.snapshot(int(profile["id"]))
+        if row.get("hash") and int(row.get("state") or 0) and not int(row.get("complete") or 0)
+        and not row.get("paused") and row.get("status") != "Error"
+        and not str(row.get("after_check") or "").startswith("paused")
+    ]
+
+
+def downloads_blocked(profile_id: int) -> list[str]:
+    """Return why the planner keeps downloads paused now, or an empty list. Smart Queue asks before it starts anything."""
+    profile_id = int(profile_id or 0)
+    if profile_id in _PAUSE_REASONS:
+        return list(_PAUSE_REASONS[profile_id])
+    # After an application start the planner has not decided yet; paused torrents show that a pause was active.
+    settings = get_settings(profile_id, system_execution=True)
+    if settings["enabled"] and not settings["dry_run"] and _planned_paused(profile_id):
+        return ["startup"]
+    return []
 
 
 def _remember_paused(profile_id: int, hashes: list[str], reason: str) -> None:
@@ -443,7 +472,7 @@ def _planned_paused(profile_id: int) -> list[str]:
 
 def _clear_planned(profile_id: int, hashes: list[str] | None = None) -> None:
     with connect() as conn:
-        if hashes:
+        if hashes is not None:
             conn.executemany("DELETE FROM download_plan_paused WHERE profile_id=? AND torrent_hash=?", [(profile_id, h) for h in hashes])
         else:
             conn.execute("DELETE FROM download_plan_paused WHERE profile_id=?", (profile_id,))
@@ -505,12 +534,14 @@ def evaluate(profile: dict, settings: dict | None = None, now: datetime | None =
     else:
         down = int(settings["weekend_down"] if weekend else settings["weekday_down"])
         up = int(settings["weekend_up"] if weekend else settings["weekday_up"])
-    if quiet or pause_downloads:
-        down = 0
     cpu = None
     if settings["load_protection_enabled"] or settings["auto_pause_cpu_enabled"]:
-        # Note: Both planner protections share one process-wide stable CPU sample so a second thread-local psutil read cannot collapse to a false 0%.
-        usage = rtorrent.local_system_usage()
+        # The load that matters is the one of the computer on which rTorrent runs.
+        try:
+            usage = rtorrent.remote_system_usage(profile) if profile.get("is_remote") else rtorrent.local_system_usage()
+        except Exception as exc:
+            LOGGER.warning("Planner of profile %s does not know the CPU load: %s", profile.get("id"), exc)
+            usage = {}
         sampled_cpu = usage.get("cpu") if isinstance(usage, dict) else None
         if sampled_cpu is not None:
             cpu = float(sampled_cpu)
@@ -543,8 +574,14 @@ def evaluate(profile: dict, settings: dict | None = None, now: datetime | None =
             up = nu
             reasons.append("network_limit_up")
     if override_active:
+        # The override suspends the whole plan, so the normal limits of the profile apply.
         pause_downloads = False
+        down = up = 0
         reasons = ["manual_override"]
+    plan_down, plan_up = down, up
+    base = profile_speed_limits.get_limits(int(profile.get("id") or 0))
+    # 0 in the plan means "no limit from the planner": the limit set for the profile stays in force.
+    down, up = down or int(base["down"]), up or int(base["up"])
     return {
         "enabled": bool(settings["enabled"]),
         "profile_id": int(profile.get("id") or 0),
@@ -557,6 +594,8 @@ def evaluate(profile: dict, settings: dict | None = None, now: datetime | None =
         "reasons": reasons,
         "down": down,
         "up": up,
+        "plan_down": plan_down,
+        "plan_up": plan_up,
         "weekend": weekend,
         "quiet": quiet,
         "in_night_window": in_night,
@@ -565,116 +604,229 @@ def evaluate(profile: dict, settings: dict | None = None, now: datetime | None =
     }
 
 
+def _applied_key(profile_id: int) -> str:
+    return f"download_planner.applied_limits.{int(profile_id)}"
+
+
+def planner_limited(profile_id: int) -> set[str]:
+    """Return the directions whose current rTorrent limit was set by the planner."""
+    with connect() as conn:
+        row = conn.execute("SELECT value FROM app_settings WHERE key=?", (_applied_key(profile_id),)).fetchone()
+    return set(filter(None, str((row or {}).get("value") or "").split(",")))
+
+
+def _store_planner_limited(profile_id: int, directions: set[str]) -> None:
+    with connect() as conn:
+        conn.execute("INSERT OR REPLACE INTO app_settings(key,value) VALUES(?,?)", (_applied_key(profile_id), ",".join(sorted(directions))))
+
+
+def _apply_limits(profile: dict, plan_down: int, plan_up: int, *, force: bool = False) -> dict | None:
+    """Apply planner limits, and give the profile limits back when the plan has none.
+
+    A direction that the planner neither limits now nor limited before is left alone.
+    """
+    profile_id = int(profile["id"])
+    base = profile_speed_limits.get_limits(profile_id)
+    limited = planner_limited(profile_id)
+    wanted: dict[str, int | None] = {}
+    for direction, value in (("down", plan_down), ("up", plan_up)):
+        if value:
+            wanted[direction] = int(value)
+        elif direction in limited or base["configured"]:
+            wanted[direction] = int(base[direction])
+        else:
+            wanted[direction] = None
+    now_limited = {direction for direction, value in (("down", plan_down), ("up", plan_up)) if value}
+    key = (wanted["down"], wanted["up"])
+    if key == (None, None) or (not force and _LAST_LIMITS.get(profile_id) == key):
+        return None
+    if now_limited - limited:
+        # Stored first: if the application stops right now, the limit is still known to be ours.
+        _store_planner_limited(profile_id, limited | now_limited)
+    rtorrent.set_limits(profile, wanted["down"], wanted["up"])
+    _store_planner_limited(profile_id, now_limited)
+    _LAST_LIMITS[profile_id] = key
+    return wanted
+
+
+def _pause_downloads(profile: dict, hashes: list[str], reasons: list[str]) -> dict:
+    """Pause torrents and remember exactly these, so only they are resumed later."""
+    profile_id = int(profile["id"])
+    # Written before the pause: a crash in between must not leave paused torrents nobody will resume.
+    _remember_paused(profile_id, hashes, ",".join(reasons))
+    action = rtorrent.action(profile, hashes, "pause", {"source": "download_planner", "reasons": reasons})
+    not_paused = [str(item.get("hash")) for item in action.get("results") or [] if not item.get("ok", True) or item.get("skipped")]
+    _clear_planned(profile_id, not_paused)
+    return action
+
+
+def _resume_planned(profile: dict) -> tuple[int, dict | None]:
+    """Resume the torrents that the planner paused and that are still paused."""
+    from .rtorrent import state as torrent_state
+
+    profile_id = int(profile["id"])
+    hashes = _planned_paused(profile_id)
+    if not hashes:
+        return 0, None
+    # A torrent that the user has stopped or started in the meantime keeps the user's choice.
+    results = torrent_state.start_many(
+        rtorrent.client_for(profile), hashes,
+        guard=lambda before: "" if before["paused"] or before["after_check"].startswith("paused") else "changed_by_user",
+    )
+    failed = [h for h, item in results.items() if not item["ok"] and item.get("skipped") != "missing_info_hash"]
+    _clear_planned(profile_id, [h for h in hashes if h not in failed])
+    resumed = sum(1 for item in results.values() if item["ok"] and not item.get("skipped"))
+    return resumed, {"ok": not failed, "count": resumed, "failed": failed}
+
+
+def _release(profile: dict, settings: dict) -> dict:
+    """Undo what the planner did, after it was switched off."""
+    profile_id = int(profile["id"])
+    _PAUSE_REASONS.pop(profile_id, None)
+    result: dict[str, Any] = {}
+    if planner_limited(profile_id):
+        result["limits"] = _apply_limits(profile, 0, 0, force=True)
+    if _planned_paused(profile_id):
+        if settings.get("auto_resume"):
+            result["resumed"], _details = _resume_planned(profile)
+        else:
+            _clear_planned(profile_id)
+    if result:
+        _append_history(profile_id, "planner_disabled", {"resumed": result.get("resumed", 0)})
+    return result
+
+
 def enforce(profile: dict, force: bool = False, user_id: int | None = None, system_execution: bool = False) -> dict:
     """Apply planner decisions as an authorized user or trusted scheduler."""
     # Note: Manual checks retain RW enforcement while saved profile plans continue independently from user permissions.
     profile_id = int(profile.get("id") or 0)
-    execution_user_id = int(user_id or auth.current_user_id() or profile.get("user_id") or default_user_id())
-    settings = get_settings(profile_id, execution_user_id, system_execution)
-    if not system_execution and not auth.can_write_profile(profile_id, execution_user_id):
-        return {"ok": True, "enabled": False, "profile_id": profile_id, "skipped": True, "reason": "execution user has no write access", "history": history(profile_id, 20), "history_total": history_count(profile_id)}
-    user_id = execution_user_id
-    if not settings.get("enabled"):
-        return {"ok": True, "enabled": False, "profile_id": profile_id, "history": history(profile_id, 20), "history_total": history_count(profile_id), "preview": preview(profile, user_id=execution_user_id, system_execution=system_execution)}
+    user_id = int(user_id or auth.current_user_id() or profile.get("user_id") or default_user_id())
+    settings = get_settings(profile_id, user_id, system_execution)
+    enabled = bool(settings.get("enabled"))
+
+    def respond(**values: Any) -> dict:
+        return {"ok": True, "enabled": enabled, "profile_id": profile_id, **values}
+
+    if not system_execution and not auth.can_write_profile(profile_id, user_id):
+        return {**respond(skipped=True, reason="execution user has no write access"), "enabled": False}
     startup_remaining = int(PLANNER_STARTUP_DELAY_SECONDS - (time.monotonic() - _APP_STARTED_AT))
     if not force and startup_remaining > 0:
         # Note: The background planner keeps the same startup grace as rTorrent config apply, while manual checks still run immediately.
-        return {"ok": True, "enabled": True, "profile_id": profile_id, "skipped": True, "reason": "startup_delay", "retry_after_seconds": startup_remaining}
+        return respond(skipped=True, reason="startup_delay", retry_after_seconds=startup_remaining)
+    dry_run = bool(settings.get("dry_run"))
+    if not enabled or dry_run:
+        # A plan that was switched off or changed to a dry run gives back everything it holds.
+        _PAUSE_REASONS.pop(profile_id, None)
+        if planner_limited(profile_id) or _planned_paused(profile_id):
+            _release(profile, settings)
+    if not enabled:
+        if not force:
+            return respond(skipped=True)
+        return respond(history=history(profile_id, 20), history_total=history_count(profile_id), preview=preview(profile, user_id=user_id, system_execution=system_execution))
     now = time.monotonic()
     interval = int(settings.get("check_interval_seconds") or 30)
-    if not force and now - _LAST_RUN.get(profile_id, 0) < interval:
-        return {"ok": True, "enabled": True, "profile_id": profile_id, "skipped": True}
+    if not force and profile_id in _LAST_RUN and now - _LAST_RUN[profile_id] < interval - 1:
+        return respond(skipped=True)
     _LAST_RUN[profile_id] = now
     ready, connection_error = _rtorrent_ready(profile)
     if not ready:
         _log_connection_status(profile, "waiting", f"Download Planner is waiting for rTorrent: {connection_error}", error=connection_error, user_id=user_id, system_execution=system_execution)
-        return {"ok": True, "enabled": True, "profile_id": profile_id, "skipped": True, "reason": "rtorrent_unavailable", "error": connection_error, "retry_after_seconds": interval}
+        # The restarted rTorrent will not know our limits, so they are sent again.
+        _LAST_LIMITS.pop(profile_id, None)
+        return respond(skipped=True, reason="rtorrent_unavailable", error=connection_error, retry_after_seconds=interval)
     _log_connection_status(profile, "connected", "Download Planner detected a working rTorrent connection", user_id=user_id, system_execution=system_execution)
-    decision = evaluate(profile, settings, user_id=execution_user_id, system_execution=system_execution)
-    result: dict[str, Any] = {"ok": True, "enabled": True, **decision, "limits_changed": False, "paused": 0, "resumed": 0}
-    wanted_limits = (int(decision["down"]), int(decision["up"]))
-    dry_run = bool(settings.get("dry_run")) or bool(force and str(profile.get("dry_run") or "").lower() == "true")
-    result["dry_run"] = dry_run
-    if force or _LAST_LIMITS.get(profile_id) != wanted_limits:
-        if not dry_run:
-            rtorrent.set_limits(profile, wanted_limits[0], wanted_limits[1])
-            _LAST_LIMITS[profile_id] = wanted_limits
-        result["limits_changed"] = True
-        _append_history(profile_id, "speed_limit_change", {"down": wanted_limits[0], "up": wanted_limits[1], "dry_run": dry_run})
-    if decision["pause_downloads"]:
-        hashes = _active_downloading_hashes(profile)
-        if hashes:
-            if dry_run:
-                paused_hashes = list(hashes)
-                action = {"dry_run": True, "requested_count": len(hashes)}
-            else:
-                # Note: Record every torrent immediately after its successful pause so a later partial failure cannot leave an untracked paused torrent.
-                paused_hashes = []
-                pause_results = []
-                try:
-                    for torrent_hash in hashes:
-                        item = rtorrent.action(profile, [torrent_hash], "pause", {"source": "download_planner", "reasons": decision["reasons"]})
-                        pause_results.append(item)
-                        if int(item.get("count") or 0) > 0:
-                            paused_hashes.append(torrent_hash)
-                            _remember_paused(profile_id, [torrent_hash], ",".join(decision["reasons"]))
-                except Exception:
-                    result["paused"] = len(paused_hashes)
-                    result["pause_result"] = {"ok": False, "count": len(paused_hashes), "results": pause_results}
-                    if paused_hashes:
-                        _append_history(profile_id, "paused_torrents", {"count": len(paused_hashes), "reasons": decision["reasons"], "dry_run": False, "partial": True})
-                    raise
-                action = {"ok": True, "count": len(paused_hashes), "requested_count": len(hashes), "results": pause_results}
-            result["paused"] = len(paused_hashes)
-            result["pause_result"] = action
-            _append_history(profile_id, "paused_torrents", {"count": len(paused_hashes), "reasons": decision["reasons"], "dry_run": dry_run})
-            if "high_cpu" in decision["reasons"] or "high_load" in decision["reasons"]:
-                _append_history(profile_id, "cpu_protection_trigger", {"cpu": decision.get("cpu"), "dry_run": dry_run})
-            if "high_disk" in decision["reasons"]:
-                _append_history(profile_id, "disk_protection_trigger", {"disk": decision.get("disk"), "dry_run": dry_run})
-    elif settings.get("auto_resume"):
-        grace = int(settings.get("auto_resume_grace_seconds") or 0)
-        last_trigger = 0.0
-        for item in history(profile_id, 20):
-            if item.get("event") in {"paused_torrents", "cpu_protection_trigger", "disk_protection_trigger"}:
-                last_trigger = _parse_iso_ts(item.get("at"))
-                break
-        if grace and last_trigger and time.time() - last_trigger < grace:
-            result["resume_wait_seconds"] = int(grace - (time.time() - last_trigger))
-        else:
-            hashes = _planned_paused(profile_id)
+
+    decision = evaluate(profile, settings, user_id=user_id, system_execution=system_execution)
+    reasons = list(decision["reasons"])
+    result = {**decision, **respond(dry_run=dry_run, limits_changed=False, paused=0, resumed=0)}
+    if dry_run:
+        _record_dry_run(profile, decision, result, force)
+    else:
+        # The block comes first, so Smart Queue cannot start anything between the decision and the pause.
+        if decision["pause_downloads"]:
+            _PAUSE_REASONS[profile_id] = reasons
+        limits = _apply_limits(profile, decision["plan_down"], decision["plan_up"], force=force)
+        if limits:
+            result["limits_changed"] = True
+            _append_history(profile_id, "speed_limit_change", {"down": decision["down"], "up": decision["up"], "rule": decision["matched_rule"]})
+        if decision["pause_downloads"]:
+            _PAUSE_ENDED_AT.pop(profile_id, None)
+            hashes = _active_downloading_hashes(profile)
             if hashes:
-                action = {"dry_run": True} if dry_run else rtorrent.action(profile, hashes, "resume", {"source": "download_planner"})
-                if not dry_run:
-                    _clear_planned(profile_id, hashes)
-                result["resumed"] = len(hashes)
-                result["resume_result"] = action
-                _append_history(profile_id, "resumed_torrents", {"count": len(hashes), "dry_run": dry_run})
+                action = _pause_downloads(profile, hashes, reasons)
+                if "high_disk" in reasons and action.get("count"):
+                    alerts.report(profile_id, "disk_full", [f"The disk is {decision.get('disk')}% full. {int(action['count'])} torrents were paused."])
+                result["paused"] = int(action.get("count") or 0)
+                result["pause_result"] = action
+                _append_history(profile_id, "paused_torrents", {
+                    "count": result["paused"], "rule": decision["matched_rule"], "reason": ", ".join(reasons),
+                    "cpu": decision.get("cpu"), "disk": decision.get("disk"), "failed": int(action.get("failed_count") or 0),
+                })
+        else:
+            _finish_pause(profile, settings, result)
     result["history"] = history(profile_id, 20)
     result["history_total"] = history_count(profile_id)
-    result["preview"] = preview(profile, user_id=execution_user_id, system_execution=system_execution)
+    result["preview"] = _preview_payload(profile_id, decision)
     return result
 
 
-def preview(profile: dict, user_id: int | None = None, system_execution: bool = False) -> dict:
-    """Return the current planner decision without mutating rTorrent."""
-    # Note: Preview shares disk-source resolution with enforce so read-only UI and background results stay consistent.
-    profile_id = int(profile.get("id") or 0)
-    resolved_user_id = int(user_id or auth.current_user_id() or profile.get("user_id") or default_user_id())
-    settings = get_settings(profile_id, resolved_user_id, system_execution)
-    decision = evaluate(profile, settings, user_id=resolved_user_id, system_execution=system_execution)
+def _finish_pause(profile: dict, settings: dict, result: dict) -> None:
+    """Resume torrents after the pause conditions are gone for the configured grace time."""
+    profile_id = int(profile["id"])
+    if not _planned_paused(profile_id):
+        _PAUSE_REASONS[profile_id] = []
+        return
+    if not settings.get("auto_resume"):
+        # They stay paused as a decision of the user; a later plan must not resume them by surprise.
+        _clear_planned(profile_id)
+        _PAUSE_REASONS[profile_id] = []
+        return
+    grace = int(settings.get("auto_resume_grace_seconds") or 0)
+    ended = _PAUSE_ENDED_AT.setdefault(profile_id, time.monotonic())
+    wait = int(grace - (time.monotonic() - ended))
+    if wait > 0:
+        _PAUSE_REASONS[profile_id] = ["resume_grace"]
+        result["resume_wait_seconds"] = wait
+        return
+    _PAUSE_REASONS[profile_id] = []
+    resumed, details = _resume_planned(profile)
+    result["resumed"] = resumed
+    result["resume_result"] = details
+    if resumed:
+        _append_history(profile_id, "resumed_torrents", {"resumed": resumed, "count": 0, "rule": result.get("matched_rule")})
+
+
+def _record_dry_run(profile: dict, decision: dict, result: dict, force: bool) -> None:
+    """Report what the plan would do. A row is written only when the decision changes."""
+    profile_id = int(profile["id"])
+    hashes = _active_downloading_hashes(profile) if decision["pause_downloads"] else []
+    result["paused"] = len(hashes)
+    key = (decision["down"], decision["up"], decision["pause_downloads"], decision["matched_rule"])
+    if not force and _LAST_DRY_RUN.get(profile_id) == key:
+        return
+    _LAST_DRY_RUN[profile_id] = key
+    _append_history(profile_id, "dry_run", {
+        "down": decision["down"], "up": decision["up"], "count": len(hashes), "rule": decision["matched_rule"],
+        "reason": ", ".join(decision["reasons"]) if decision["pause_downloads"] else "", "dry_run": True,
+    })
+
+
+def _preview_payload(profile_id: int, decision: dict) -> dict:
     return {
         "profile_id": profile_id,
-        "profile_name": decision.get("profile_name"),
-        "matched_rule": decision.get("matched_rule"),
-        "next_change_at": decision.get("next_change_at"),
-        "pause_downloads": decision.get("pause_downloads"),
-        "down": decision.get("down"),
-        "up": decision.get("up"),
+        **{key: decision.get(key) for key in ("profile_name", "matched_rule", "next_change_at", "pause_downloads", "down", "up", "plan_down", "plan_up")},
         "reasons": decision.get("reasons", []),
         "manual_override_until": decision.get("manual_override_until", ""),
         "dry_run": decision.get("dry_run", False),
     }
+
+
+def preview(profile: dict, user_id: int | None = None, system_execution: bool = False) -> dict:
+    """Return the current planner decision without mutating rTorrent."""
+    profile_id = int(profile.get("id") or 0)
+    user_id = int(user_id or auth.current_user_id() or profile.get("user_id") or default_user_id())
+    settings = get_settings(profile_id, user_id, system_execution)
+    return _preview_payload(profile_id, evaluate(profile, settings, user_id=user_id, system_execution=system_execution))
 
 
 def start_scheduler(socketio=None) -> None:
@@ -685,35 +837,46 @@ def start_scheduler(socketio=None) -> None:
             return
         _SCHEDULER_STARTED = True
 
-    def loop():
+    def start(target, *args) -> None:
+        if socketio:
+            socketio.start_background_task(target, *args)
+        else:
+            threading.Thread(target=target, args=args, daemon=True, name="pytorrent-download-planner").start()
+
+    def run_profile(profile: dict, lock) -> None:
+        from .websocket import emit_profile_event
+        profile_id = int(profile["id"])
+        try:
+            # Note: The profile owner labels audit records only; saved planner state authorizes background execution.
+            result = enforce(profile, force=False, user_id=_audit_user_id(profile), system_execution=True)
+            if socketio and result.get("enabled") and not result.get("skipped"):
+                emit_profile_event(socketio, "download_plan_update", result, profile_id)
+        except Exception as exc:
+            if not rtorrent.is_rtorrent_unavailable_error(exc):
+                LOGGER.warning("Planner of profile %s failed", profile_id, exc_info=True)
+            if socketio:
+                emit_profile_event(socketio, "download_plan_update", {"ok": False, "profile_id": profile_id, "error": str(exc)}, profile_id)
+        finally:
+            lock.release()
+
+    def loop() -> None:
         while True:
             try:
-                from .websocket import emit_profile_event
                 for profile in _all_profiles():
-                    profile_id = int(profile.get("id") or 0)
-                    if not profile_id:
-                        continue
-                    lock = _profile_lock(profile_id)
+                    # Every profile has its own thread, so one rTorrent that does not answer cannot delay the others.
+                    lock = _profile_lock(int(profile["id"]))
                     if not lock.acquire(blocking=False):
                         continue
                     try:
-                        # Note: The profile owner labels audit records only; saved planner state authorizes background execution.
-                        result = enforce(profile, force=False, user_id=_audit_user_id(profile), system_execution=True)
-                        if socketio and result.get("enabled") and not result.get("skipped"):
-                            emit_profile_event(socketio, "download_plan_update", result, profile_id)
-                    except Exception as exc:
-                        if socketio:
-                            emit_profile_event(socketio, "download_plan_update", {"ok": False, "profile_id": profile_id, "error": str(exc)}, profile_id)
-                    finally:
+                        start(run_profile, profile, lock)
+                    except Exception:
                         lock.release()
+                        raise
             except Exception:
-                pass
+                LOGGER.exception("Planner pass failed")
             if socketio:
-                socketio.sleep(30)
+                socketio.sleep(10)
             else:
-                time.sleep(30)
+                time.sleep(10)
 
-    if socketio:
-        socketio.start_background_task(loop)
-    else:
-        threading.Thread(target=loop, daemon=True, name="pytorrent-download-planner-scheduler").start()
+    start(loop)

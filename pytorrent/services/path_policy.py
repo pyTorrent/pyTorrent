@@ -30,16 +30,6 @@ def remote_path_inside_roots(path: str, roots: list[str]) -> bool:
     return False
 
 
-def require_remote_path(path: str, roots: list[str], *, default_path: str = "") -> str:
-    """Resolve and authorize a remote path against backend-owned profile roots."""
-    # Note: Empty browse paths resolve to the profile root rather than the process/rTorrent current directory.
-    candidate = str(path or "").strip() or str(default_path or "").strip()
-    clean = normalize_remote_path(candidate)
-    if not clean or not remote_path_inside_roots(clean, roots):
-        raise PermissionError("Path is outside the profile download root")
-    return clean
-
-
 def require_local_path(path: str, roots: list[str]) -> Path:
     """Resolve a local source and require it to stay inside an approved local profile root."""
     # Note: Resolving both sides also prevents a symlink from escaping the approved download root.

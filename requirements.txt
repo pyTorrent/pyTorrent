@@ -4,5 +4,5 @@ python-dotenv>=1.0
 geoip2>=4.8
 psutil>=5.9
 simple-websocket>=1.0
-gunicorn>=22.0
+gunicorn>=23.0
 hachoir>=3.3

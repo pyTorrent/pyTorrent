@@ -1,115 +1,84 @@
+"""Smart Queue: keep a limited number of downloads running and rotate the ones that do not progress.
+
+One pass has three separate steps, so each can be reasoned about and tested on its own:
+
+1. ``load_context`` reads settings, exclusions, timers and retry times from the database.
+2. ``build_plan`` decides, without any side effects, what to stop and start. The dry run uses the same function.
+3. ``_execute`` applies the plan in small batches. Every change is checked against the live
+   torrent state right before it is made, because the poller snapshot can be seconds old.
+"""
 from __future__ import annotations
-from collections import Counter
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any
 import json
 import os
+import threading
 import time
+from xmlrpc.client import Fault
 from ..config import BASE_DIR, SMART_QUEUE_LABEL, SMART_QUEUE_STALLED_LABEL
 from ..db import connect, default_user_id, utcnow
 from . import rtorrent
-from .preferences import active_profile, get_profile
+from .preferences import active_profile
+from .rtorrent import state as torrent_state
 
+MODE_FULL = 'full'
+MODE_REFILL = 'refill'
+MODE_SURGE = 'surge'
+HOLD_STALLED = 'stalled'
+HOLD_START_FAILED = 'start_failed'
+HOLD_START_NEXT = 'start_next'  # the user moved this torrent to the front; retry_at is the time of the request
+STATUS_LIST_LIMIT = 50
 
-SMART_QUEUE_START_BATCH_SIZE = 40
-SMART_QUEUE_START_BATCH_PAUSE_SECONDS = 0.75
-SMART_QUEUE_START_VERIFY_ATTEMPTS = 30
-SMART_QUEUE_START_VERIFY_DELAY_SECONDS = 2.0
+# Opening files can take rTorrent a while, and it answers nobody meanwhile, so batches stay small.
+START_BATCH_SIZE = 25
+STOP_BATCH_SIZE = 50
+START_BACKOFF_SECONDS = 600
+START_BACKOFF_MAX_SECONDS = 6 * 3600
+HISTORY_LIST_LIMIT = 200
+MANUAL_CHECK_LOCK_TIMEOUT = 60.0
 SMART_QUEUE_DIAGNOSTICS_LOG = BASE_DIR / 'data' / 'smart_queue.log'
-SMART_QUEUE_DIAGNOSTICS_MAX_ITEMS = 200
+
+_profile_locks: dict[int, threading.Lock] = {}
+_profile_locks_guard = threading.Lock()
+
+
+def _profile_lock(profile_id: int) -> threading.Lock:
+    """Only one pass per profile: two overlapping passes would each fill the same free slots."""
+    with _profile_locks_guard:
+        return _profile_locks.setdefault(int(profile_id), threading.Lock())
 
 
 def _diagnostics_mode() -> str:
     raw = os.getenv('PYTORRENT_SMART_QUEUE_DIAGNOSTICS', 'none').strip().lower()
-    aliases = {
-        '': 'none',
-        '0': 'none',
-        'false': 'none',
-        'off': 'none',
-        'disabled': 'none',
-        'debbug': 'debug',
-        'full': 'debug',
-        '1': 'debug',
-        'true': 'debug',
-        'yes': 'debug',
-        'on': 'debug',
-    }
-    mode = aliases.get(raw, raw)
-    return mode if mode in {'none', 'short', 'debug'} else 'none'
+    if raw in {'short', 'debug'}:
+        return raw
+    return 'debug' if raw in {'1', 'true', 'yes', 'on', 'full'} else 'none'
 
 
 def _diagnostics_max_items() -> int:
     try:
-        return max(1, int(os.getenv('PYTORRENT_SMART_QUEUE_DIAGNOSTICS_MAX_ITEMS', str(SMART_QUEUE_DIAGNOSTICS_MAX_ITEMS))))
+        return max(1, int(os.getenv('PYTORRENT_SMART_QUEUE_DIAGNOSTICS_MAX_ITEMS', '200')))
     except (TypeError, ValueError):
-        return SMART_QUEUE_DIAGNOSTICS_MAX_ITEMS
+        return 200
 
 
-def _diagnostics_sample(items: list[Any] | tuple[Any, ...] | set[Any], limit: int | None = None) -> list[Any]:
-    max_items = _diagnostics_max_items() if limit is None else max(1, int(limit))
-    return list(items)[:max_items]
-
-
-def _diagnostics_torrent(t: dict[str, Any] | None) -> dict[str, Any]:
-    if not t:
-        return {}
-    down_rate = int(t.get('down_rate') or 0)
-    return {
-        'hash': str(t.get('hash') or ''),
-        'name': str(t.get('name') or ''),
-        'state': int(t.get('state') or 0),
-        'active': int(t.get('active') or 0),
-        'complete': int(t.get('complete') or 0),
-        'status': str(t.get('status') or ''),
-        'paused': bool(t.get('paused')),
-        'hashing': int(t.get('hashing') or 0),
-        'priority': int(t.get('priority') or 0),
-        'down_rate': down_rate,
-        'up_rate': int(t.get('up_rate') or 0),
-        'last_activity': int(t.get('last_activity') or 0),
-        'peers': int(t.get('peers') or 0),
-        'seeds': int(t.get('seeds') or 0),
-        'label': str(t.get('label') or ''),
-        'message': str(t.get('message') or ''),
-    }
-
-
-def _diagnostics_torrents(torrents: list[dict[str, Any]], limit: int | None = None) -> list[dict[str, Any]]:
-    return [_diagnostics_torrent(t) for t in _diagnostics_sample(torrents, limit)]
-
-
-def _pending_reason_counts(items: list[dict[str, Any]]) -> dict[str, int]:
-    return dict(Counter(str(item.get('pending_reason') or 'unknown') for item in items))
-
-
-def _hash_sample(values: list[str] | set[str], limit: int = 100) -> list[str]:
-    """Return a bounded hash list for UI logs without storing oversized diagnostics."""
-    return [str(v) for v in list(values)[:max(1, int(limit))] if str(v)]
-
-
-def _decision_text(stopped: int, started: int, stalled_detected: int, stalled_stopped: int, protected_stalled: int) -> str:
-    """Build a compact Smart Queue decision label for the history table."""
-    parts = [f"stopped {stopped}", f"started {started}"]
-    if stalled_detected:
-        stalled_part = f"stalled {stalled_stopped}/{stalled_detected} stopped"
-        if protected_stalled:
-            stalled_part += f", {protected_stalled} protected"
-        parts.append(stalled_part)
-    return "; ".join(parts)
+def _compact(value: Any, limit: int = HISTORY_LIST_LIMIT) -> Any:
+    """Cut long lists, so one pass over thousands of torrents cannot bloat the database."""
+    if isinstance(value, dict):
+        return {key: _compact(item, limit) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_compact(item, limit) for item in list(value)[:limit]]
+    return value
 
 
 def _diagnostics_write(event: str, summary: dict[str, Any], debug: dict[str, Any] | None = None) -> None:
     mode = _diagnostics_mode()
     if mode == 'none':
         return
-    payload: dict[str, Any] = {
-        'timestamp': utcnow(),
-        'event': event,
-        'mode': mode,
-        **summary,
-    }
+    limit = _diagnostics_max_items()
+    payload: dict[str, Any] = {'timestamp': utcnow(), 'event': event, 'mode': mode, **_compact(summary, limit)}
     if mode == 'debug' and debug:
-        payload['debug'] = debug
+        payload['debug'] = _compact(debug, limit)
     try:
         SMART_QUEUE_DIAGNOSTICS_LOG.parent.mkdir(parents=True, exist_ok=True)
         with SMART_QUEUE_DIAGNOSTICS_LOG.open('a', encoding='utf-8') as handle:
@@ -163,6 +132,7 @@ def _default_settings(profile_id: int) -> dict[str, Any]:
         'protect_active_below_cap': 1,
         'prefer_partial_progress': 1,
         'auto_stop_idle': 0,
+        'stalled_retry_minutes': 720,
         'updated_at': utcnow(),
     }
 
@@ -207,6 +177,8 @@ def save_settings(profile_id: int, data: dict[str, Any], user_id: int | None = N
         'prefer_partial_progress': 1 if data.get('prefer_partial_progress', current.get('prefer_partial_progress', 1)) else 0,
         # Note: Optional safety valve that disables Smart Queue when there are no active or waiting downloads to manage.
         'auto_stop_idle': 1 if data.get('auto_stop_idle', current.get('auto_stop_idle', 0)) else 0,
+        # Note: Stalled torrents get another chance after this time, but only in slots nobody else needs. 0 keeps them stopped.
+        'stalled_retry_minutes': _int_setting(data, current, 'stalled_retry_minutes', 720, 0),
     }
     refill_mode = str(data.get('refill_mode') or '').strip().lower()
     if refill_mode not in {'auto', 'custom', 'off'}:
@@ -223,35 +195,14 @@ def save_settings(profile_id: int, data: dict[str, Any], user_id: int | None = N
     settings['surge_refill_enabled'] = 1 if data.get('surge_refill_enabled', current.get('surge_refill_enabled', 0)) else 0
     settings['surge_refill_interval_minutes'] = _int_setting(data, current, 'surge_refill_interval_minutes', 1440, 1)
     settings['surge_refill_batch_size'] = _int_setting(data, current, 'surge_refill_batch_size', 2000, 1)
-    now = utcnow()
+    values = {'profile_id': int(profile_id), **settings, 'updated_at': utcnow()}
+    columns = list(values)
+    updates = ', '.join(f'{name}=excluded.{name}' for name in columns if name != 'profile_id')
     with connect() as conn:
         conn.execute(
-            '''INSERT INTO smart_queue_settings(profile_id,enabled,max_active_downloads,stalled_seconds,min_speed_bytes,min_seeds,min_peers,ignore_seed_peer,ignore_speed,enforce_active_limit_immediately,manage_stopped,cooldown_minutes,stop_batch_size,start_grace_seconds,protect_active_below_cap,prefer_partial_progress,auto_stop_idle,refill_enabled,refill_interval_minutes,surge_refill_enabled,surge_refill_interval_minutes,surge_refill_batch_size,updated_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-               ON CONFLICT(profile_id) DO UPDATE SET
-               enabled=excluded.enabled,
-               max_active_downloads=excluded.max_active_downloads,
-               stalled_seconds=excluded.stalled_seconds,
-               min_speed_bytes=excluded.min_speed_bytes,
-               min_seeds=excluded.min_seeds,
-               min_peers=excluded.min_peers,
-               ignore_seed_peer=excluded.ignore_seed_peer,
-               ignore_speed=excluded.ignore_speed,
-               enforce_active_limit_immediately=excluded.enforce_active_limit_immediately,
-               manage_stopped=excluded.manage_stopped,
-               cooldown_minutes=excluded.cooldown_minutes,
-               stop_batch_size=excluded.stop_batch_size,
-               start_grace_seconds=excluded.start_grace_seconds,
-               protect_active_below_cap=excluded.protect_active_below_cap,
-               prefer_partial_progress=excluded.prefer_partial_progress,
-               auto_stop_idle=excluded.auto_stop_idle,
-               refill_enabled=excluded.refill_enabled,
-               refill_interval_minutes=excluded.refill_interval_minutes,
-               surge_refill_enabled=excluded.surge_refill_enabled,
-               surge_refill_interval_minutes=excluded.surge_refill_interval_minutes,
-               surge_refill_batch_size=excluded.surge_refill_batch_size,
-               updated_at=excluded.updated_at''',
-            (profile_id, settings['enabled'], settings['max_active_downloads'], settings['stalled_seconds'], settings['min_speed_bytes'], settings['min_seeds'], settings['min_peers'], settings['ignore_seed_peer'], settings['ignore_speed'], settings['enforce_active_limit_immediately'], settings['manage_stopped'], settings['cooldown_minutes'], settings['stop_batch_size'], settings['start_grace_seconds'], settings['protect_active_below_cap'], settings['prefer_partial_progress'], settings['auto_stop_idle'], settings['refill_enabled'], settings['refill_interval_minutes'], settings['surge_refill_enabled'], settings['surge_refill_interval_minutes'], settings['surge_refill_batch_size'], now),
+            f"INSERT INTO smart_queue_settings({','.join(columns)}) VALUES({','.join('?' for _ in columns)}) "
+            f"ON CONFLICT(profile_id) DO UPDATE SET {updates}",
+            tuple(values[name] for name in columns),
         )
     return get_settings(profile_id, user_id)
 
@@ -264,19 +215,23 @@ def list_exclusions(profile_id: int, user_id: int | None = None) -> list[dict[st
         ).fetchall()
 
 
-def set_exclusion(profile_id: int, torrent_hash: str, excluded: bool, reason: str = '', user_id: int | None = None) -> None:
+def set_exclusions(profile_id: int, hashes: list[str], excluded: bool, reason: str = '') -> None:
     now = utcnow()
     with connect() as conn:
         if excluded:
-            conn.execute(
+            conn.executemany(
                 'INSERT OR REPLACE INTO smart_queue_exclusions(profile_id,torrent_hash,reason,created_at) VALUES(?,?,?,?)',
-                (profile_id, torrent_hash, reason, now),
+                [(profile_id, torrent_hash, reason, now) for torrent_hash in hashes],
             )
         else:
-            conn.execute(
+            conn.executemany(
                 'DELETE FROM smart_queue_exclusions WHERE profile_id=? AND torrent_hash=?',
-                (profile_id, torrent_hash),
+                [(profile_id, torrent_hash) for torrent_hash in hashes],
             )
+
+
+def set_exclusion(profile_id: int, torrent_hash: str, excluded: bool, reason: str = '') -> None:
+    set_exclusions(profile_id, [torrent_hash], excluded, reason)
 
 
 
@@ -287,13 +242,13 @@ def add_history(profile_id: int, event: str, paused: list[str] | None = None, re
     with connect() as conn:
         conn.execute(
             'INSERT INTO smart_queue_history(profile_id,event,paused_count,resumed_count,checked_count,details_json,created_at) VALUES(?,?,?,?,?,?,?)',
-            (profile_id, event, len(paused), len(resumed), int(checked or 0), json.dumps({**details, 'paused': paused, 'resumed': resumed}), utcnow()),
+            (profile_id, event, len(paused), len(resumed), int(checked or 0), json.dumps({**_compact(details), 'paused': paused[:HISTORY_LIST_LIMIT], 'resumed': resumed[:HISTORY_LIST_LIMIT]}), utcnow()),
         )
 
 def list_history(profile_id: int, user_id: int | None = None, limit: int = 30) -> list[dict[str, Any]]:
     with connect() as conn:
         return conn.execute(
-            'SELECT * FROM smart_queue_history WHERE profile_id=? ORDER BY created_at DESC LIMIT ?',
+            'SELECT * FROM smart_queue_history WHERE profile_id=? ORDER BY id DESC LIMIT ?',
             (profile_id, max(1, min(int(limit or 30), 100))),
         ).fetchall()
 
@@ -328,7 +283,7 @@ def _latest_history_event(profile_id: int, user_id: int | None = None) -> str:
     # Note: Disabled Smart Queue should leave one waiting marker, not a poller-generated log stream.
     with connect() as conn:
         row = conn.execute(
-            'SELECT event FROM smart_queue_history WHERE profile_id=? ORDER BY created_at DESC LIMIT 1',
+            'SELECT event FROM smart_queue_history WHERE profile_id=? ORDER BY id DESC LIMIT 1',
             (profile_id,),
         ).fetchone()
     return str((row or {}).get('event') or '')
@@ -352,1570 +307,698 @@ def _excluded_hashes(profile_id: int, user_id: int | None = None) -> set[str]:
     return {r['torrent_hash'] for r in list_exclusions(profile_id)}
 
 
-
-def _label_names(value: str | None) -> list[str]:
-    names: list[str] = []
-    for part in str(value or '').replace(';', ',').replace('|', ',').split(','):
-        label = part.strip()
-        if label and label not in names:
-            names.append(label)
-    return names
+def _has_label(torrent: dict[str, Any], label: str) -> bool:
+    return label in torrent_state.label_names(torrent.get('label'))
 
 
-def _label_value(labels: list[str]) -> str:
-    output: list[str] = []
-    for label in labels:
-        item = str(label or '').strip()
-        if item and item not in output:
-            output.append(item)
-    return ', '.join(output)
-
-
-def _has_smart_queue_label(value: str | None) -> bool:
-    return SMART_QUEUE_LABEL in _label_names(value)
-
-
-
-def _smart_queue_label_cleanup_value(live_label: str | None, previous_label: str | None = None) -> str:
-    """Return label value with only the Smart Queue technical marker removed.
-
-    User labels present in rTorrent are preserved. The previous-label fallback is used only
-    when the live value contains no user label after removing the technical marker, which
-    protects torrents that were labeled by older builds that overwrote custom1.
-    """
-    live_user_labels = [label for label in _label_names(live_label) if label != SMART_QUEUE_LABEL]
-    if live_user_labels:
-        return _label_value(live_user_labels)
-    previous_user_labels = [label for label in _label_names(previous_label) if label != SMART_QUEUE_LABEL]
-    return _label_value(previous_user_labels)
-
-
-def _has_stalled_label(value: str | None) -> bool:
-    # Note: Stalled is an exact technical label; lower-case variants are normal user labels.
-    return SMART_QUEUE_STALLED_LABEL in _label_names(value)
-
-
-
-def _ensure_stalled_label(client: Any, torrent_hash: str, current_label: str = '') -> bool:
-    labels = [label for label in _label_names(current_label) if label != SMART_QUEUE_LABEL]
-    changed = False
-    if SMART_QUEUE_STALLED_LABEL not in labels:
-        labels.append(SMART_QUEUE_STALLED_LABEL)
-        changed = True
-    if SMART_QUEUE_LABEL in _label_names(current_label):
-        changed = True
-    if not changed:
-        return True
+def _number(torrent: dict[str, Any], key: str) -> int:
     try:
-        # Note: Stalled marking is idempotent; it adds Stalled and removes only the Smart Queue technical marker.
-        client.call('d.custom1.set', torrent_hash, _label_value(labels))
-        return True
-    except Exception:
+        return int(torrent.get(key) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _is_checking(torrent: dict[str, Any]) -> bool:
+    """A check is running, or pyTorrent has not yet restored the state from before the check."""
+    return bool(_number(torrent, 'hashing') or torrent.get('after_check')) or str(torrent.get('status') or '') == 'Checking'
+
+
+def is_running_download(torrent: dict[str, Any]) -> bool:
+    """Return True for a torrent that occupies a download slot, whoever started it."""
+    if _number(torrent, 'complete') or _is_checking(torrent) or torrent.get('paused'):
         return False
+    # A storage error leaves state=1, but nothing is downloaded, so it must not block a slot.
+    return bool(_number(torrent, 'state')) and str(torrent.get('status') or '') != 'Error'
 
 
-def _without_stalled_label(value: str | None) -> str:
-    """Return labels without Smart Queue's Stalled marker."""
-    # Note: This keeps user labels intact while clearing only the automatic stalled state.
-    return _label_value([label for label in _label_names(value) if label != SMART_QUEUE_STALLED_LABEL])
-
-
-def _clear_stalled_label(client: Any, torrent_hash: str, current_label: str = '') -> bool:
-    """Remove the Stalled marker from a torrent that is active again."""
-    labels = _label_names(current_label)
-    if SMART_QUEUE_STALLED_LABEL not in labels:
+def is_waiting_download(torrent: dict[str, Any]) -> bool:
+    """Return True for a stopped, unfinished torrent that Smart Queue may start."""
+    if _number(torrent, 'complete') or _is_checking(torrent) or torrent.get('paused') or _number(torrent, 'state'):
         return False
-    try:
-        # Note: Active downloads must not keep the Stalled marker after they resume transferring.
-        client.call('d.custom1.set', torrent_hash, _without_stalled_label(current_label))
+    # Priority "off" is the user's way to say that a torrent should not be downloaded.
+    return _number(torrent, 'priority') > 0 if torrent.get('priority') is not None else True
+
+
+def has_recent_transfer(torrent: dict[str, Any], stalled_seconds: int, now_ts: float | None = None) -> bool:
+    """Return True when data moved now or within the stalled window."""
+    if _number(torrent, 'down_rate') > 0 or _number(torrent, 'up_rate') > 0:
         return True
-    except Exception:
+    last_activity = _number(torrent, 'last_activity')
+    return last_activity > 0 and (now_ts or time.time()) - last_activity < max(1, int(stalled_seconds or 0))
+
+
+def is_stalled(torrent: dict[str, Any], settings: dict[str, Any], now_ts: float | None = None) -> bool:
+    """Return True when the stalled timer of a running torrent should be counting."""
+    if has_recent_transfer(torrent, int(settings.get('stalled_seconds') or 300), now_ts):
         return False
-
-
-
-def _remember_auto_label(profile_id: int, torrent_hash: str, previous_label: str) -> None:
-    now = utcnow()
-    with connect() as conn:
-        row = conn.execute(
-            'SELECT previous_label FROM smart_queue_auto_labels WHERE profile_id=? AND torrent_hash=?',
-            (profile_id, torrent_hash),
-        ).fetchone()
-        if row:
-            conn.execute(
-                'UPDATE smart_queue_auto_labels SET updated_at=? WHERE profile_id=? AND torrent_hash=?',
-                (now, profile_id, torrent_hash),
-            )
-        else:
-            conn.execute(
-                'INSERT INTO smart_queue_auto_labels(profile_id,torrent_hash,previous_label,created_at,updated_at) VALUES(?,?,?,?,?)',
-                (profile_id, torrent_hash, previous_label, now, now),
-            )
-
-
-def _read_label(client: Any, torrent_hash: str, fallback: str = '') -> str:
-    try:
-        return str(client.call('d.custom1', torrent_hash) or '')
-    except Exception:
-        return fallback
-
-
-def _restore_auto_label(client: Any, profile_id: int, torrent_hash: str, current_label: str | None = None) -> bool:
-    """Remove only Smart Queue's technical marker while preserving user labels."""
-    with connect() as conn:
-        row = conn.execute(
-            'SELECT previous_label FROM smart_queue_auto_labels WHERE profile_id=? AND torrent_hash=?',
-            (profile_id, torrent_hash),
-        ).fetchone()
-        previous_label = str((row or {}).get('previous_label') or '')
-        live_label = _read_label(client, torrent_hash, current_label or '')
-        if not row and not _has_smart_queue_label(live_label):
-            return False
-        try:
-            if _has_smart_queue_label(live_label) or row:
-                # Note: Remove Smart Queue only. Never clear unrelated labels when a torrent enters downloading.
-                client.call('d.custom1.set', torrent_hash, _smart_queue_label_cleanup_value(live_label, previous_label))
-            if row:
-                conn.execute('DELETE FROM smart_queue_auto_labels WHERE profile_id=? AND torrent_hash=?', (profile_id, torrent_hash))
-            return True
-        except Exception:
-            return False
-
-
-
-
-
-def _call_rtorrent_setter(client: Any, method: str, value: int) -> bool:
-    """Set a scalar rTorrent setting while tolerating XMLRPC signature differences."""
-    for args in ((int(value),), ('', int(value))):
-        try:
-            client.call(method, *args)
-            return True
-        except Exception:
-            continue
-    return False
-
-
-def _ensure_rtorrent_download_cap(client: Any, max_active: int, profile_id: int | None = None) -> dict[str, Any]:
-    """Raise rTorrent download caps that can silently limit Smart Queue to one item."""
-    result: dict[str, Any] = {'checked': False, 'updated': False, 'items': []}
-    # Note: rTorrent may have separate global and per-throttle limits. When div=1,
-    # starts can effectively stop at one active torrent even when the target is 100.
-    for key in ('throttle.max_downloads.global', 'throttle.max_downloads.div'):
-        item: dict[str, Any] = {'key': key, 'checked': False, 'updated': False}
-        try:
-            current = int(client.call(key) or 0)
-            item.update({'checked': True, 'current': current, 'target': int(max_active)})
-            result['checked'] = True
-            # Note: 0 means unlimited; raise only positive limits lower than the target.
-            if 0 < current < max_active:
-                ok = _call_rtorrent_setter(client, f'{key}.set', int(max_active))
-                item['updated'] = ok
-                if ok:
-                    result['updated'] = True
-                    item['new'] = int(max_active)
-                    result.setdefault('current', current)
-                    result['new'] = int(max_active)
-        except Exception as exc:
-            item.update({'error': str(exc)})
-        result['items'].append(item)
-    if result.get('updated') and profile_id:
-        # Note: Smart Queue can raise rTorrent slot limits; invalidate footer metadata without touching unrelated runtime caches.
-        try:
-            rtorrent.clear_status_meta_cache(int(profile_id))
-        except Exception:
-            pass
-    return result
-
-
-def _start_download(client: Any, profile_id: int, torrent: dict[str, Any]) -> dict[str, Any]:
-    """Start only stopped Smart Queue candidates; paused torrents are a user decision."""
-    h = str(torrent.get('hash') or '')
-    if not h:
-        return {'hash': h, 'ok': False, 'error': 'missing hash'}
-    if _is_user_paused(torrent):
-        # Note: Smart Queue never unpauses user-paused torrents; it manages only stopped items.
-        return {'hash': h, 'ok': False, 'skipped': 'user_paused'}
-    # Note: Remove Smart Queue's technical hold before d.open/d.start. Some rTorrent/ruTorrent setups
-    # attach behavior to labels, so the queue must start the same item state the manual Start sees.
-    label_cleanup = _restore_auto_label(client, profile_id, h, str(torrent.get('label') or ''))
-    # Note: Smart Queue selected this candidate as stopped, so force the real start path.
-    # A live state=1/active=0 after auto-check is not necessarily a user pause.
-    result = rtorrent.start_or_resume_hash(client, h, prefer_start=True)
-    result['label_cleanup'] = bool(label_cleanup)
-    return result
-
-
-def _smart_queue_multicall(client: Any, hashes: list[str], fields: tuple[tuple[str, str], ...]) -> dict[str, dict[str, Any]]:
-    """Read Smart Queue verification fields in one XML-RPC round trip."""
-    # Note: Smart Queue uses system.multicall exclusively; transport/shape failures become per-item diagnostics instead of triggering legacy getter calls or aborting the queue cycle.
-    clean_hashes = [str(h or "").strip() for h in hashes if str(h or "").strip()]
-    calls = [{"methodName": method, "params": [h]} for h in clean_hashes for _key, method in fields]
-    if not calls:
-        return {}
-    try:
-        raw = client.call("system.multicall", calls)
-        if not isinstance(raw, (list, tuple)) or len(raw) != len(calls):
-            raise RuntimeError("Invalid system.multicall response from rTorrent")
-    except Exception as exc:
-        error = str(exc or "rTorrent system.multicall failed")
-        return {
-            h: {"_multicall_error": error, **{f"{key}_error": error for key, _method in fields}}
-            for h in clean_hashes
-        }
-    result = {h: {} for h in clean_hashes}
-    offset = 0
-    for h in clean_hashes:
-        for key, _method in fields:
-            value = raw[offset]
-            offset += 1
-            if isinstance(value, dict) and ("faultCode" in value or "faultString" in value):
-                result[h][f"{key}_error"] = str(value.get("faultString") or value.get("faultCode") or "rTorrent multicall fault")
-                continue
-            if isinstance(value, (list, tuple)) and len(value) == 1:
-                value = value[0]
-            result[h][key] = value
-    return result
-
-
-def _verify_started_downloads(
-    client: Any,
-    hashes: list[str],
-    attempts: int = SMART_QUEUE_START_VERIFY_ATTEMPTS,
-    delay: float = SMART_QUEUE_START_VERIFY_DELAY_SECONDS,
-) -> tuple[list[str], list[dict[str, Any]]]:
-    """Verify started torrents with batched, read-only state checks."""
-    pending = [h for h in hashes if h]
-    seen_started: set[str] = set()
-    checks = max(1, int(attempts or 1))
-    wait = max(0.1, float(delay or 0.1))
-    verify_fields = (("state", "d.state"), ("active", "d.is_active"))
-
-    for attempt in range(checks):
-        if attempt:
-            time.sleep(wait)
-        batched = _smart_queue_multicall(client, pending, verify_fields)
-        transport_error = ""
-        for h in list(pending):
-            values = batched.get(h, {})
-            if values.get("_multicall_error"):
-                transport_error = str(values.get("_multicall_error") or "rTorrent system.multicall failed")
-                continue
-            try:
-                started = bool(int(values.get("state") or 0) or int(values.get("active") or 0))
-            except Exception:
-                started = False
-            if started:
-                seen_started.add(h)
-                pending.remove(h)
-        if not pending or transport_error:
-            break
-
-    started = [h for h in hashes if h in seen_started]
-    if transport_error:
-        # Note: A failed batched verification is reported as pending/rpc_error immediately; do not spend another SCGI retry cycle on diagnostic getters.
-        pending_states = {
-            h: {
-                "hash": h,
-                "state_error": transport_error,
-                "active_error": transport_error,
-                "started": False,
-                "pending_reason": "rpc_error",
-            }
-            for h in hashes if h and h not in seen_started
-        }
-    else:
-        pending_states = _read_live_start_states(client, [h for h in hashes if h and h not in seen_started])
-    no_effect: list[dict[str, Any]] = []
-    for h in hashes:
-        if h and h not in seen_started:
-            live = pending_states.get(h) or {'hash': h, 'started': False, 'pending_reason': 'rpc_error', 'state_error': 'missing Smart Queue verification result'}
-            live['verify_attempts'] = checks
-            live['verify_delay_seconds'] = wait
-            no_effect.append(live)
-    return started, no_effect
-
-
-
-
-def _start_and_verify_downloads(client: Any, profile_id: int, torrents: list[dict[str, Any]]) -> dict[str, Any]:
-    """Start Smart Queue candidates in moderate batches and verify them after rTorrent catches up."""
-    start_failed: list[dict[str, str]] = []
-    start_requested: list[str] = []
-    start_results: list[dict[str, Any]] = []
-    batch_size = max(1, int(SMART_QUEUE_START_BATCH_SIZE))
-    pause = max(0.0, float(SMART_QUEUE_START_BATCH_PAUSE_SECONDS))
-
-    for offset in range(0, len(torrents), batch_size):
-        batch = torrents[offset:offset + batch_size]
-        for t in batch:
-            h = str(t.get('hash') or '')
-            if not h:
-                continue
-            try:
-                result = _start_download(client, profile_id, t)
-                start_results.append(result)
-                if result.get('ok', True):
-                    start_requested.append(h)
-                else:
-                    start_failed.append({'hash': h, 'error': str(result.get('error') or result.get('skipped') or 'start rejected')})
-            except Exception as exc:
-                start_failed.append({'hash': h, 'error': str(exc)})
-        if offset + batch_size < len(torrents) and pause:
-            time.sleep(pause)
-
-    active_verified, start_pending_confirmation = _verify_started_downloads(
-        client,
-        start_requested,
-        SMART_QUEUE_START_VERIFY_ATTEMPTS,
-        SMART_QUEUE_START_VERIFY_DELAY_SECONDS,
+    min_peers = int(settings.get('min_peers') or 0)
+    slow = bool(settings.get('ignore_speed')) or _number(torrent, 'down_rate') <= int(settings.get('min_speed_bytes') or 0)
+    few_sources = bool(settings.get('ignore_seed_peer')) or (
+        _number(torrent, 'seeds') <= int(settings.get('min_seeds') or 0)
+        and (min_peers <= 0 or _number(torrent, 'peers') <= min_peers)
     )
-    return {
-        'active_verified': active_verified,
-        'start_failed': start_failed,
-        'start_no_effect': [],
-        'start_pending_confirmation': start_pending_confirmation,
-        'start_requested': start_requested,
-        'start_results': start_results,
-        'start_batch_size': batch_size,
-        'start_batch_pause_seconds': pause,
-        'start_verify_attempts': SMART_QUEUE_START_VERIFY_ATTEMPTS,
-        'start_verify_delay_seconds': SMART_QUEUE_START_VERIFY_DELAY_SECONDS,
-    }
+    return slow and few_sources
 
 
-def _read_live_start_states(client: Any, hashes: list[str]) -> dict[str, dict[str, Any]]:
-    fields = (
-        ('name', 'd.name'),
-        ('state', 'd.state'),
-        ('active', 'd.is_active'),
-        ('open', 'd.is_open'),
-        ('complete', 'd.complete'),
-        ('hashing', 'd.hashing'),
-        ('priority', 'd.priority'),
-        ('down_rate', 'd.down.rate'),
-        ('peers', 'd.peers_connected'),
-        ('seeds', 'd.peers_complete'),
-        ('message', 'd.message'),
-        ('label', 'd.custom1'),
-    )
-    # Note: A single system.multicall is authoritative for Smart Queue diagnostics; per-field faults are preserved as diagnostics instead of triggering extra SCGI calls.
-    batched = _smart_queue_multicall(client, hashes, fields)
-    results: dict[str, dict[str, Any]] = {}
-    numeric = {'state', 'active', 'open', 'complete', 'hashing', 'priority', 'down_rate', 'peers', 'seeds'}
-    for h in hashes:
-        if not h:
-            continue
-        values = batched.get(h, {})
-        result: dict[str, Any] = {'hash': h}
-        for key, _method in fields:
-            error_key = f'{key}_error'
-            if error_key in values:
-                result[error_key] = str(values[error_key])
-                continue
-            if key not in values:
-                result[error_key] = 'missing value in rTorrent system.multicall response'
-                continue
-            try:
-                result[key] = int(values[key] or 0) if key in numeric else str(values[key] or '')
-            except Exception as exc:
-                result[error_key] = str(exc)
-        result['started'] = bool(int(result.get('state') or 0) or int(result.get('active') or 0))
-        result['pending_reason'] = _classify_pending_start_state(result)
-        results[h] = result
-    return results
+def stalled_timer_key(settings: dict[str, Any]) -> str:
+    """Identify the stalled rules a timer was started with; other rules start a new timer."""
+    keys = ('min_speed_bytes', 'min_seeds', 'min_peers', 'stalled_seconds', 'ignore_seed_peer', 'ignore_speed')
+    return 'v6|' + '|'.join(f'{key}={int(settings.get(key) or 0)}' for key in keys)
 
 
-def _read_live_start_state(client: Any, torrent_hash: str) -> dict[str, Any]:
-    # Note: Single-item Smart Queue diagnostics use the same one-request multicall path as batch verification.
-    return _read_live_start_states(client, [torrent_hash]).get(torrent_hash, {'hash': torrent_hash, 'pending_reason': 'rpc_error'})
-
-
-def _classify_pending_start_state(state: dict[str, Any]) -> str:
-    if any(str(key).endswith('_error') for key in state):
-        return 'rpc_error'
-    if int(state.get('hashing') or 0):
-        return 'checking'
-    if int(state.get('complete') or 0):
-        return 'complete'
-    if int(state.get('priority') or 0) <= 0:
-        return 'priority_off'
-    if not int(state.get('state') or 0):
-        return 'stopped' if int(state.get('open') or 0) else 'closed'
-    if int(state.get('seeds') or 0) <= 0 and int(state.get('peers') or 0) <= 0:
-        return 'no_sources'
-    if str(state.get('message') or '').strip():
-        return 'message'
-    if not int(state.get('active') or 0):
-        return 'inactive'
-    return 'unknown'
-
-
-def _is_user_paused(torrent: dict[str, Any]) -> bool:
-    """Return True for torrents paused by the user; Smart Queue must not touch them."""
-    status = str(torrent.get('status') or '').lower()
-    return bool(torrent.get('paused')) or status == 'paused'
-
-def _set_smart_queue_label(client: Any, torrent_hash: str, current_label: str = '', attempts: int = 3) -> bool:
-    for attempt in range(max(1, attempts)):
-        try:
-            # Always merge with the live rTorrent label. The snapshot passed by Smart Queue can be
-            # stale when a user labels a newly added torrent around the same time as auto-check/refill.
-            live_label = _read_label(client, torrent_hash, current_label or '')
-            labels = _label_names(live_label)
-            if SMART_QUEUE_LABEL in labels:
-                return True
-            labels.append(SMART_QUEUE_LABEL)
-            client.call('d.custom1.set', torrent_hash, _label_value(labels))
-            return True
-        except Exception:
-            if attempt < attempts - 1:
-                time.sleep(0.05)
-    return False
-
-
-def _mark_auto_stopped(client: Any, profile_id: int, torrent: dict[str, Any]) -> bool:
-    torrent_hash = str(torrent.get('hash') or '')
-    if not torrent_hash:
-        return False
-    previous = _read_label(client, torrent_hash, str(torrent.get('label') or ''))
-    if not _has_smart_queue_label(previous):
-        _remember_auto_label(profile_id, torrent_hash, previous)
-    return _set_smart_queue_label(client, torrent_hash, previous)
-
-
-
-def _record_start_grace(profile_id: int, hashes: list[str]) -> None:
-    """Remember queue-started torrents so stalled detection gives them a warm-up window."""
-    clean = [str(h or '').strip() for h in hashes if str(h or '').strip()]
-    if not clean:
-        return
-    now = utcnow()
-    with connect() as conn:
-        for torrent_hash in clean:
-            conn.execute(
-                'INSERT OR REPLACE INTO smart_queue_start_grace(profile_id,torrent_hash,started_at,updated_at) VALUES(?,?,?,?)',
-                (profile_id, torrent_hash, now, now),
-            )
-
-
-def _load_active_start_grace(profile_id: int, grace_seconds: int, now_ts: float) -> set[str]:
-    """Return hashes still inside the post-start warm-up window and purge expired rows."""
-    grace = max(0, int(grace_seconds or 0))
-    if grace <= 0:
-        with connect() as conn:
-            conn.execute('DELETE FROM smart_queue_start_grace WHERE profile_id=?', (profile_id,))
-        return set()
-    active: set[str] = set()
-    expired: list[str] = []
-    with connect() as conn:
-        rows = conn.execute('SELECT torrent_hash, started_at FROM smart_queue_start_grace WHERE profile_id=?', (profile_id,)).fetchall()
-        for row in rows:
-            torrent_hash = str(row.get('torrent_hash') or '')
-            if not torrent_hash:
-                continue
-            if now_ts - _ts(row.get('started_at')) < grace:
-                active.add(torrent_hash)
-            else:
-                expired.append(torrent_hash)
-        for torrent_hash in expired:
-            conn.execute('DELETE FROM smart_queue_start_grace WHERE profile_id=? AND torrent_hash=?', (profile_id, torrent_hash))
-    return active
-
-
-def _is_started_download_slot(torrent: dict[str, Any] | None) -> bool:
-    """Return True for incomplete torrents already started in rTorrent, including manual starts."""
-    if not torrent or int(torrent.get('complete') or 0):
-        return False
-    status = str(torrent.get('status') or '').lower()
-    if status == 'checking':
-        return False
-    # Note: Manual Start changes d.state first; d.is_active may stay 0 while rTorrent is queued or idle.
-    return bool(int(torrent.get('state') or 0) or int(torrent.get('active') or 0))
-
-
-def _is_smart_queue_hold(torrent: dict[str, Any] | None, manage_stopped: bool = True) -> bool:
-    if not torrent or int(torrent.get('complete') or 0):
-        return False
-    if _is_started_download_slot(torrent):
-        # Note: A manual start can leave the Smart Queue label behind; started items are active slots, not holds.
-        return False
-    if _has_stalled_label(str(torrent.get('label') or '')):
-        return False
-    if _is_user_paused(torrent):
-        # Note: Paused torrents are always treated as user-controlled and are not Smart Queue holds.
-        return False
-    if _has_smart_queue_label(str(torrent.get('label') or '')):
-        return True
-    # Note: Smart Queue manages stopped torrents by default; the old manage_stopped flag is ignored for compatibility.
-    return not int(torrent.get('state') or 0)
-
-
-def _clear_untracked_smart_queue_label(client: Any, torrent_hash: str, current_label: str) -> bool:
-    if not _has_smart_queue_label(current_label):
-        return False
+def progress_value(torrent: dict[str, Any]) -> float:
     try:
-        # Note: Clear only the orphaned Smart Queue marker and keep unrelated labels intact.
-        client.call('d.custom1.set', torrent_hash, _smart_queue_label_cleanup_value(current_label))
-        return True
-    except Exception:
-        return False
-
-
-def _cleanup_auto_labels(client: Any, profile_id: int, torrents: list[dict[str, Any]], keep_hashes: set[str], manage_stopped: bool = True) -> list[str]:
-    by_hash = {str(t.get('hash') or ''): t for t in torrents}
-    restored: list[str] = []
-    with connect() as conn:
-        rows = conn.execute('SELECT torrent_hash FROM smart_queue_auto_labels WHERE profile_id=?', (profile_id,)).fetchall()
-    tracked_hashes = {str(row.get('torrent_hash') or '') for row in rows if row.get('torrent_hash')}
-
-    for row in rows:
-        h = str(row.get('torrent_hash') or '')
-        t = by_hash.get(h)
-        if not h or h in keep_hashes:
-            continue
-        current_label = '' if t is None else str(t.get('label') or '')
-        if not _is_smart_queue_hold(t, manage_stopped):
-            if _restore_auto_label(client, profile_id, h, None if t is None else current_label):
-                restored.append(h)
-            continue
-        if not _has_smart_queue_label(current_label):
-            _set_smart_queue_label(client, h, current_label)
-
-    for h, t in by_hash.items():
-        if not h or h in keep_hashes or h in tracked_hashes or _is_smart_queue_hold(t, manage_stopped):
-            continue
-        if _clear_untracked_smart_queue_label(client, h, str(t.get('label') or '')):
-            restored.append(h)
-    return restored
-
-
-def _is_running_download_slot(t: dict[str, Any]) -> bool:
-    """Return True for incomplete torrents that already occupy a Smart Queue slot."""
-    # Note: Do not exclude Smart Queue/Stalled labels here. Manual Start can leave old labels,
-    # and those torrents still must count toward the global Smart Queue limit.
-    return _is_started_download_slot(t) and not _is_user_paused(t)
-
-
-def _has_recent_transfer_activity(t: dict[str, Any], stalled_seconds: int) -> bool:
-    """Return True when a torrent is currently transferring or was active within the stalled window."""
-    # Note: Live transfer rates always protect a torrent from being marked as stalled.
-    if int(t.get('down_rate') or 0) > 0 or int(t.get('up_rate') or 0) > 0:
-        return True
-    last_activity = int(t.get('last_activity') or 0)
-    if last_activity <= 0:
-        return False
-    return time.time() - last_activity < max(1, int(stalled_seconds or 0))
-
-
-def _is_stalled_download(t: dict[str, Any], min_speed: int, min_seeds: int, min_peers: int, stalled_seconds: int, ignore_seed_peer: bool, ignore_speed: bool) -> bool:
-    """Return True when a started torrent should begin or continue the stalled timer."""
-    # Note: Recent transfer activity wins over ignored source/speed criteria, preventing active torrents from being stopped as stalled.
-    if _has_recent_transfer_activity(t, stalled_seconds):
-        return False
-    speed_ok = True if ignore_speed else int(t.get('down_rate') or 0) <= max(0, int(min_speed or 0))
-    source_ok = True if ignore_seed_peer else int(t.get('seeds') or 0) <= max(0, int(min_seeds or 0)) and (min_peers <= 0 or int(t.get('peers') or 0) <= min_peers)
-    return speed_ok and source_ok
-
-
-def _stalled_timer_key(min_speed: int, min_seeds: int, min_peers: int, stalled_seconds: int, ignore_seed_peer: bool, ignore_speed: bool) -> str:
-    """Return a stable key for the stalled rules that started the current timer."""
-    # Note: Version bump clears old timers created by the previous ignore-speed/source behavior.
-    return f"v5|speed={int(min_speed or 0)}|seeds={int(min_seeds or 0)}|peers={int(min_peers or 0)}|seconds={int(stalled_seconds or 0)}|ignore_sources={int(bool(ignore_seed_peer))}|ignore_speed={int(bool(ignore_speed))}"
-
-
-def _is_low_activity_download(t: dict[str, Any], min_speed: int, min_seeds: int, min_peers: int, stalled_seconds: int, ignore_seed_peer: bool = False, ignore_speed: bool = False) -> bool:
-    """Return True when a started torrent is weak and should be stopped first."""
-    # Note: Active transfers are never preferred for cleanup while non-transferring rows are available.
-    if _has_recent_transfer_activity(t, stalled_seconds):
-        return False
-    low_speed = False if ignore_speed else int(t.get('down_rate') or 0) <= max(0, int(min_speed or 0))
-    low_seeds = False if ignore_seed_peer else int(t.get('seeds') or 0) <= max(0, int(min_seeds or 0))
-    low_peers = False if ignore_seed_peer or min_peers <= 0 else int(t.get('peers') or 0) <= max(0, int(min_peers or 0))
-    return low_speed or low_seeds or low_peers
-
-
-def _is_waiting_download_candidate(t: dict[str, Any], manage_stopped: bool) -> bool:
-    """Return True for stopped torrents Smart Queue may start later."""
-    if int(t.get('complete') or 0):
-        return False
-    if str(t.get('status') or '').lower() == 'checking':
-        # Note: Torrents still being checked must finish post-check handling before Smart Queue may start them.
-        return False
-    if _has_stalled_label(str(t.get('label') or '')):
-        return False
-    if _is_user_paused(t):
-        # Note: User-paused torrents are never candidates, even when they have no Smart Queue label.
-        return False
-    if _has_smart_queue_label(str(t.get('label') or '')):
-        return True
-    # Note: Enabled Smart Queue manages all stopped torrents; no separate stopped-torrent switch is needed.
-    return not int(t.get('state') or 0)
-
-
-
-def _progress_value(torrent: dict[str, Any]) -> float:
-    """Return a safe 0-100 progress value for queue ranking."""
-    try:
-        value = float(torrent.get('progress') or 0)
+        return max(0.0, min(100.0, float(torrent.get('progress') or 0)))
     except (TypeError, ValueError):
         return 0.0
-    return max(0.0, min(100.0, value))
 
 
-def _start_candidate_sort_key(torrent: dict[str, Any], prefer_partial_progress: bool) -> tuple[float, float, int, int, int]:
-    """Rank stopped downloads for starting; partial progress can win so work is finished first."""
-    progress = _progress_value(torrent)
-    # Note: Existing partial downloads are preferred by default, then higher progress, then better source counts.
-    partial_rank = 1.0 if prefer_partial_progress and 0.0 < progress < 100.0 else 0.0
+def _start_sort_key(torrent: dict[str, Any], prefer_partial: bool) -> tuple:
+    """Best candidate first: priority, started work, known sources, then the oldest torrent."""
+    progress = progress_value(torrent)
     return (
-        partial_rank,
-        progress if prefer_partial_progress else 0.0,
-        int(torrent.get('seeds') or 0),
-        int(torrent.get('peers') or 0),
-        int(torrent.get('down_rate') or 0),
+        -_number(torrent, 'priority'),
+        0 if prefer_partial and 0.0 < progress < 100.0 else 1,
+        -progress if prefer_partial else 0.0,
+        -_number(torrent, 'seeds'),
+        -_number(torrent, 'peers'),
+        _number(torrent, 'created') or 2**62,
+        str(torrent.get('hash') or ''),
     )
 
-def _split_start_candidates(torrents: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Return all stopped torrents as start candidates without relying on stale source counts."""
-    # Note: rTorrent/tracker source counts can be missing before announce, so start decisions are not filtered by seeds or peers.
-    return list(torrents), []
+
+def _overflow_sort_key(torrent: dict[str, Any], stalled_hashes: set[str]) -> tuple:
+    """Torrents over the limit are stopped starting from the least finished one."""
+    return (
+        progress_value(torrent),
+        0 if torrent['hash'] in stalled_hashes else 1,
+        _number(torrent, 'down_rate'),
+        _number(torrent, 'seeds'),
+        _number(torrent, 'peers'),
+        torrent['hash'],
+    )
+
+
+def _remaining(last: str | None, minutes: int) -> int:
+    started = _ts(last)
+    return max(0, int(started + minutes * 60 - time.time())) if started and minutes > 0 else 0
 
 
 def cooldown_remaining(settings: dict[str, Any]) -> int:
-    # Note: Returns seconds remaining until the next automatic Smart Queue run is allowed.
-    last = _ts(settings.get('last_run_at'))
-    minutes = max(1, int(settings.get('cooldown_minutes') or 10))
-    if not last:
-        return 0
-    return max(0, int((last + minutes * 60) - time.time()))
-
+    """Return seconds until the next automatic full pass."""
+    return _remaining(settings.get('last_run_at'), max(1, int(settings.get('cooldown_minutes') or 10)))
 
 
 def refill_remaining(settings: dict[str, Any]) -> int:
-    # Note: Custom refill interval is separate from the full Smart Queue cooldown.
     if not int(settings.get('refill_enabled') or 0):
         return 0
-    minutes = int(settings.get('refill_interval_minutes') or 0)
-    if minutes <= 0:
-        return 0
-    last = _ts(settings.get('last_refill_at'))
-    if not last:
-        return 0
-    return max(0, int((last + minutes * 60) - time.time()))
+    return _remaining(settings.get('last_refill_at'), int(settings.get('refill_interval_minutes') or 0))
 
 
-def _smart_queue_torrents(profile: dict, torrents_snapshot: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-    # Note: Automatic Smart Queue may reuse the poller's current snapshot, while manual/standalone calls keep the original fresh rTorrent read.
-    if torrents_snapshot is not None:
-        return [dict(torrent) for torrent in torrents_snapshot]
-    return rtorrent.list_torrents(profile)
+def surge_refill_remaining(settings: dict[str, Any]) -> int:
+    if not int(settings.get('surge_refill_enabled') or 0):
+        return 0
+    return _remaining(settings.get('last_surge_refill_at'), int(settings.get('surge_refill_interval_minutes') or 0))
 
 
 def _refill_mode(settings: dict[str, Any]) -> str:
-    # Note: Expose one stable frontend mode while storing compact database fields.
     if not int(settings.get('refill_enabled') or 0):
         return 'off'
     return 'custom' if int(settings.get('refill_interval_minutes') or 0) > 0 else 'auto'
 
 
-def _mark_refill_run(profile_id: int, user_id: int) -> None:
-    # Note: Custom refill interval is measured from the last lightweight refill attempt.
-    with connect() as conn:
-        conn.execute('UPDATE smart_queue_settings SET last_refill_at=?, updated_at=? WHERE profile_id=?', (utcnow(), utcnow(), profile_id))
-
-
-def _refill_underfilled_queue(profile: dict, settings: dict[str, Any], profile_id: int, user_id: int, torrents_snapshot: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    """Fill free Smart Queue slots during cooldown without running full stalled/stop logic."""
-    # Note: This lightweight pass fixes queue starvation after downloads finish or new stopped torrents are added.
-    torrents = _smart_queue_torrents(profile, torrents_snapshot)
-    user_excluded = _excluded_hashes(profile_id, user_id)
-    max_active = max(1, int(settings.get('max_active_downloads') or 5))
-    min_seeds = int(settings.get('min_seeds') or 0)
-    min_peers = int(settings.get('min_peers') or 0)
-    stalled_label_hashes = {str(t.get('hash') or '') for t in torrents if _has_stalled_label(str(t.get('label') or '')) and t.get('hash')}
-    downloading = [
-        t for t in torrents
-        if _is_running_download_slot(t)
-        and str(t.get('hash') or '') not in user_excluded
-    ]
-    stopped = [
-        t for t in torrents
-        if str(t.get('hash') or '') not in user_excluded
-        and str(t.get('hash') or '') not in stalled_label_hashes
-        and _is_waiting_download_candidate(t, True)
-        and not _is_running_download_slot(t)
-    ]
-    if int(settings.get('auto_stop_idle') or 0) and not downloading and not stopped:
-        idle_details = {
-            'decision': 'Smart Queue auto-stopped during cooldown refill: no active or waiting downloads',
-            'enabled': False,
-            'auto_stop_idle': True,
-            'cooldown_refill': True,
-            'checked': len(torrents),
-            'active_before': 0,
-            'active_after_stop': 0,
-            'active_after_expected': 0,
-            'max_active_downloads': max_active,
-            'over_limit': 0,
-            'stopped': [],
-            'started': [],
-            'start_requested': [],
-            'active_verified_count': 0,
-            'pending_confirmation_count': 0,
-            'stalled_detected': 0,
-            'stalled_stopped': 0,
-            'protected_stalled': 0,
-            'excluded': len(user_excluded),
-            'excluded_stalled': len(stalled_label_hashes),
-        }
-        _diagnostics_write('smart_queue.auto_stopped_idle', {'profile_id': profile_id, 'checked': len(torrents), 'cooldown_refill': True}, idle_details)
-        return _disable_when_idle(profile_id, user_id, torrents, idle_details)
-    available_slots = max(0, max_active - len(downloading))
-    startable_stopped, source_skipped = _split_start_candidates(stopped)
-    prefer_partial_progress = bool(int(settings.get('prefer_partial_progress', 1) or 0))
-    candidates = sorted(
-        startable_stopped,
-        key=lambda t: _start_candidate_sort_key(t, prefer_partial_progress),
-        reverse=True,
-    )
-    c = rtorrent.client_for(profile)
-    started_by_queue: list[str] = []
-    label_failed: list[str] = []
-    start_failed: list[dict[str, str]] = []
-    start_no_effect: list[dict[str, Any]] = []
-    start_requested: list[str] = []
-    start_results: list[dict[str, Any]] = []
-    to_start = candidates[:available_slots]
-    to_label_waiting = candidates[available_slots:]
-
-    for t in to_label_waiting:
-        h = str(t.get('hash') or '')
-        if not h:
-            continue
-        try:
-            if not _mark_auto_stopped(c, profile_id, t):
-                label_failed.append(h)
-        except Exception:
-            label_failed.append(h)
-
-    start_summary = _start_and_verify_downloads(c, profile_id, to_start)
-    active_verified = start_summary['active_verified']
-    start_no_effect = start_summary['start_no_effect']
-    start_pending_confirmation = start_summary.get('start_pending_confirmation', [])
-    start_failed = start_summary['start_failed']
-    start_requested = start_summary['start_requested']
-    start_results = start_summary['start_results']
-    _record_start_grace(profile_id, start_requested)
-    for h in start_requested:
-        _restore_auto_label(c, profile_id, h, None)
-        try:
-            rtorrent.clear_post_check_download_label(c, h, None)
-        except Exception:
-            label_failed.append(h)
-    started_by_queue = list(start_requested)
-    keep_labels = (
-        {str(t.get('hash') or '') for t in to_label_waiting}
-        | {str(t.get('hash') or '') for t in stopped if _has_smart_queue_label(str(t.get('label') or '')) and str(t.get('hash') or '') not in set(started_by_queue)}
-    )
-    restored = _cleanup_auto_labels(c, profile_id, torrents, keep_labels, True)
-    # Note: Cooldown refill uses started incomplete torrents as queue slots. This diagnostic
-    # explains why a refill may legitimately start nothing even when only a few torrents transfer data.
-    active_transferring = sum(1 for t in downloading if int(t.get('down_rate') or 0) > 0 or int(t.get('up_rate') or 0) > 0)
-    active_rtorrent = sum(1 for t in downloading if int(t.get('active') or 0))
-    active_state = sum(1 for t in downloading if int(t.get('state') or 0))
-    active_after_expected = len(downloading) + len(start_requested)
-    if available_slots <= 0:
-        refill_decision = f'Cooldown refill skipped: active slots at limit ({len(downloading)}/{max_active})'
-        refill_blocked_reason = 'active_slots_at_limit'
-    elif not candidates:
-        refill_decision = 'Cooldown refill skipped: no stopped candidates available'
-        refill_blocked_reason = 'no_candidates'
-    elif start_requested:
-        refill_decision = f'Cooldown refill requested {len(start_requested)} start(s)'
-        refill_blocked_reason = ''
-    else:
-        refill_decision = 'Cooldown refill ran but rTorrent did not confirm new starts yet'
-        refill_blocked_reason = 'start_not_confirmed'
-    details = {
-        'decision': refill_decision,
-        'blocked_reason': refill_blocked_reason,
-        'enabled': bool(settings.get('enabled')),
-        'cooldown_refill': True,
-        'cooldown_respected': True,
-        'refill_mode': _refill_mode(settings),
-        'refill_interval_minutes': int(settings.get('refill_interval_minutes') or 0),
-        'active_before': len(downloading),
-        'active_after_expected': active_after_expected,
-        'active_transferring_count': active_transferring,
-        'active_rtorrent_count': active_rtorrent,
-        'active_state_count': active_state,
-        'available_slots': available_slots,
-        'candidates': len(candidates),
-        'start_source_skipped': len(source_skipped),
-        'waiting_labeled': len(to_label_waiting),
-        'started_planned': len(to_start),
-        'start_requested': start_requested,
-        'start_results': start_results,
-        'start_batch_size': start_summary['start_batch_size'],
-        'start_batch_pause_seconds': start_summary['start_batch_pause_seconds'],
-        'start_verify_attempts': start_summary['start_verify_attempts'],
-        'start_verify_delay_seconds': start_summary['start_verify_delay_seconds'],
-        'start_no_effect': start_no_effect,
-        'start_pending_confirmation': start_pending_confirmation,
-        'start_failed': start_failed,
-        'active_verified': active_verified,
-        'labels_failed': label_failed,
-        'labels_restored': restored,
-        'max_active_downloads': max_active,
-        'prefer_partial_progress': prefer_partial_progress,
-        'excluded': len(user_excluded),
-        'excluded_stalled': len(stalled_label_hashes),
-    }
-    _diagnostics_write(
-        'smart_queue.cooldown_refill',
-        {
-            'profile_id': profile_id,
-            'checked': len(torrents),
-            'active_before': len(downloading),
-            'max_active_downloads': max_active,
-            'available_slots': available_slots,
-            'candidates': len(candidates),
-            'active_transferring': active_transferring,
-            'active_rtorrent': active_rtorrent,
-            'active_state': active_state,
-            'blocked_reason': refill_blocked_reason,
-            'start_source_skipped': len(source_skipped),
-            'requested': len(start_requested),
-            'verified': len(active_verified),
-            'pending': len(start_pending_confirmation),
-            'pending_reasons': _pending_reason_counts(start_pending_confirmation),
-            'start_failed': len(start_failed),
-            'no_effect': len(start_no_effect),
-            'waiting_labeled': len(to_label_waiting),
-            'labels_failed': len(label_failed),
-        },
-        {
-            'settings': {
-                'refill_mode': _refill_mode(settings),
-                'refill_interval_minutes': int(settings.get('refill_interval_minutes') or 0),
-                'min_seeds': min_seeds,
-                'min_peers': min_peers,
-                'prefer_partial_progress': prefer_partial_progress,
-            },
-            'to_start': _diagnostics_torrents(to_start),
-            'to_label_waiting': _diagnostics_torrents(to_label_waiting),
-            'source_skipped': _diagnostics_torrents(source_skipped),
-            'pending_confirmation': _diagnostics_sample(start_pending_confirmation),
-            'start_failed': _diagnostics_sample(start_failed),
-            'start_results': _diagnostics_sample(start_results),
-            'labels_failed': _diagnostics_sample(label_failed),
-        },
-    )
-    _mark_refill_run(profile_id, user_id)
-    if started_by_queue or to_label_waiting or start_failed or label_failed or restored:
-        add_history(profile_id, 'cooldown_refill', [], started_by_queue, len(torrents), details, user_id)
-    settings = get_settings(profile_id, user_id)
+def _timing(settings: dict[str, Any]) -> dict[str, Any]:
     return {
-        'ok': True,
-        'enabled': bool(settings.get('enabled')),
-        'cooldown_skipped': True,
-        'cooldown_refill': True,
-        'cooldown_respected': True,
         'refill_mode': _refill_mode(settings),
-        'refill_interval_minutes': int(settings.get('refill_interval_minutes') or 0),
+        'cooldown_remaining_seconds': cooldown_remaining(settings),
         'refill_remaining_seconds': refill_remaining(settings),
-        'paused': [],
-        'resumed': started_by_queue,
-        'stopped': [],
-        'started': started_by_queue,
-        'start_requested': start_requested,
-        'start_batch_size': start_summary['start_batch_size'],
-        'start_verify_attempts': start_summary['start_verify_attempts'],
-        'start_verify_delay_seconds': start_summary['start_verify_delay_seconds'],
-        'waiting_labeled': len(to_label_waiting),
-        'labels_restored': restored,
-        'labels_failed': label_failed,
-        'start_failed': start_failed,
-        'start_no_effect': start_no_effect,
-        'start_pending_confirmation': start_pending_confirmation,
-        'active_verified': active_verified,
-        'active_before': len(downloading),
-        'active_after_expected': active_after_expected,
-        'active_transferring_count': active_transferring,
-        'active_rtorrent_count': active_rtorrent,
-        'active_state_count': active_state,
-        'blocked_reason': refill_blocked_reason,
-        'available_slots': available_slots,
-        'start_source_skipped': len(source_skipped),
-        'checked': len(torrents),
-        'excluded': len(user_excluded),
-        'rtorrent_cap': rtorrent_cap,
-        'settings': settings,
+        'surge_refill_remaining_seconds': surge_refill_remaining(settings),
     }
 
+
+def _mark_mode_run(profile_id: int, mode: str) -> None:
+    column = {MODE_FULL: 'last_run_at', MODE_REFILL: 'last_refill_at', MODE_SURGE: 'last_surge_refill_at'}[mode]
+    with connect() as conn:
+        conn.execute(f'UPDATE smart_queue_settings SET {column}=? WHERE profile_id=?', (utcnow(), profile_id))
+
+
+def load_torrents(profile: dict, snapshot: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Return torrent rows, reusing the poller snapshot when the caller has one."""
+    if snapshot is not None:
+        return [dict(torrent) for torrent in snapshot if torrent.get('hash')]
+    from .torrent_cache import torrent_cache
+
+    # rTorrent does not report the time of the last transfer; only the poller cache knows it.
+    known = {row.get('hash'): _number(row, 'last_activity') for row in torrent_cache.snapshot(int(profile['id']))}
+    rows = [torrent for torrent in rtorrent.list_torrents(profile) if torrent.get('hash')]
+    for row in rows:
+        row['last_activity'] = max(_number(row, 'last_activity'), known.get(row['hash'], 0))
+    return rows
+
+
+def load_context(profile_id: int, settings: dict[str, Any], now_ts: float) -> dict[str, Any]:
+    """Read everything a plan needs from the database."""
+    grace = max(0, int(settings.get('start_grace_seconds') or 0))
+    timer_key = stalled_timer_key(settings)
+    with connect() as conn:
+        excluded = {row['torrent_hash'] for row in conn.execute('SELECT torrent_hash FROM smart_queue_exclusions WHERE profile_id=?', (profile_id,))}
+        started = {row['torrent_hash']: _ts(row['started_at']) for row in conn.execute('SELECT torrent_hash, started_at FROM smart_queue_start_grace WHERE profile_id=?', (profile_id,))}
+        timers = {
+            row['torrent_hash']: _ts(row['first_stalled_at'])
+            for row in conn.execute('SELECT torrent_hash, first_stalled_at, timer_key FROM smart_queue_stalled WHERE profile_id=?', (profile_id,))
+            if row['timer_key'] == timer_key
+        }
+        holds = {row['torrent_hash']: dict(row) for row in conn.execute('SELECT * FROM smart_queue_holds WHERE profile_id=?', (profile_id,))}
+    return {
+        'excluded': excluded,
+        'grace': {h for h, at in started.items() if now_ts - at < grace},
+        'timers': timers,
+        'holds': holds,
+    }
+
+
+def build_plan(settings: dict[str, Any], torrents: list[dict[str, Any]], context: dict[str, Any], *, mode: str = MODE_FULL, now_ts: float | None = None) -> dict[str, Any]:
+    """Decide what to stop and what to start. Pure: no database, no rTorrent."""
+    now_ts = time.time() if now_ts is None else now_ts
+    excluded, grace, holds = context['excluded'], context['grace'], context['holds']
+    max_active = max(1, int(settings.get('max_active_downloads') or 5))
+    stalled_seconds = max(1, int(settings.get('stalled_seconds') or 300))
+    retry_seconds = max(0, int(settings.get('stalled_retry_minutes') or 0)) * 60
+
+    managed = [t for t in torrents if t.get('hash') and t['hash'] not in excluded]
+    running = [t for t in managed if is_running_download(t)]
+    waiting = [t for t in managed if is_waiting_download(t)]
+    asked = {h: float(hold.get('retry_at') or 0) for h, hold in holds.items() if hold.get('reason') == HOLD_START_NEXT}
+    parked = [t for t in waiting if _has_label(t, SMART_QUEUE_STALLED_LABEL) and t['hash'] not in asked]
+
+    # Stalled timers. A freshly started torrent first gets time to announce and to find peers.
+    timers: dict[str, float] = {}
+    stalled: list[dict[str, Any]] = []
+    warming: list[dict[str, Any]] = []
+    for t in running:
+        if t['hash'] in grace or not is_stalled(t, settings, now_ts):
+            continue
+        timers[t['hash']] = context['timers'].get(t['hash'], now_ts)
+        left = int(timers[t['hash']] + stalled_seconds - now_ts)
+        if left <= 0:
+            stalled.append(t)
+        else:
+            warming.append({**t, 'seconds_until_stalled': left})
+    stalled.sort(key=lambda t: (timers[t['hash']], t['hash']))
+    stalled_hashes = {t['hash'] for t in stalled}
+
+    # Torrents that keep failing wait for their retry time, so they cannot starve the ones behind them.
+    held = {h for h, hold in holds.items() if hold.get('reason') == HOLD_START_FAILED and float(hold.get('retry_at') or 0) > now_ts}
+    prefer_partial = bool(int(settings.get('prefer_partial_progress', 1) or 0))
+    parked_hashes = {t['hash'] for t in parked}
+    candidates = sorted((t for t in waiting if t['hash'] not in parked_hashes), key=lambda t: (asked.get(t['hash'], float('inf')), _start_sort_key(t, prefer_partial)))
+    ready = [t for t in candidates if t['hash'] not in held]
+
+    def retry_at(t: dict[str, Any]) -> float:
+        hold = holds.get(t['hash'])
+        return float(hold.get('retry_at') or 0) if hold else now_ts + retry_seconds
+
+    retries = sorted((t for t in parked if retry_seconds and retry_at(t) <= now_ts and t['hash'] not in held), key=lambda t: (retry_at(t), t['hash']))
+
+    over_limit = max(0, len(running) - max_active)
+    overflow: list[dict[str, Any]] = []
+    replaced: list[dict[str, Any]] = []
+    batch = max(1, int(settings.get('stop_batch_size') or 50))
+    immediate = bool(int(settings.get('enforce_active_limit_immediately', 1) or 0))
+    if mode == MODE_FULL:
+        count = over_limit if immediate else min(over_limit, batch)
+        overflow = sorted(running, key=lambda t: _overflow_sort_key(t, stalled_hashes))[:count]
+        # Stalled torrents only leave when somebody waits for their slot.
+        budget = batch if immediate else max(0, batch - len(overflow))
+        protect = bool(int(settings.get('protect_active_below_cap', 1) or 0)) and len(running) < max_active
+        if not protect:
+            overflow_hashes = {t['hash'] for t in overflow}
+            free = max(0, max_active - (len(running) - len(overflow)))
+            budget = min(budget, max(0, len(ready) - free))
+            replaced = [t for t in stalled if t['hash'] not in overflow_hashes][:budget]
+
+    if mode == MODE_SURGE:
+        slots = max(1, int(settings.get('surge_refill_batch_size') or 2000))
+    else:
+        slots = max(0, max_active - (len(running) - len(overflow) - len(replaced)))
+    start = ready[:slots]
+    retry = retries[:max(0, slots - len(start))]
+    started_hashes = {t['hash'] for t in start}
+    return {
+        'mode': mode,
+        'now_ts': now_ts,
+        'max_active': max_active,
+        'running': running,
+        'candidates': candidates,
+        'ready': ready,
+        'held': [t for t in candidates if t['hash'] in held],
+        'parked': parked,
+        'timers': timers,
+        'stalled': stalled,
+        'warming': warming,
+        'protected_grace': [t for t in running if t['hash'] in grace],
+        'over_limit': over_limit,
+        'overflow': overflow,
+        'replaced': replaced,
+        'slots': slots,
+        'start': start,
+        'retry': retry,
+        'waiting': [t for t in candidates if t['hash'] not in started_hashes],
+        'checking': sum(1 for t in managed if not _number(t, 'complete') and _is_checking(t)),
+        'excluded': len(excluded),
+    }
+
+
+def _stop_guard(before: dict) -> str:
+    if before['checking'] or before['after_check']:
+        return 'checking'
+    if before['complete']:
+        return 'complete'
+    if before['paused']:
+        return 'paused'
+    return '' if before['state'] else 'already_stopped'
+
+
+def _start_guard(before: dict) -> str:
+    if before['checking'] or before['after_check']:
+        return 'checking'
+    if before['complete']:
+        return 'complete'
+    return 'already_started' if before['state'] else ''
+
+
+def _raise_download_cap(client: Any, wanted: int, profile_id: int) -> dict[str, Any]:
+    """Raise rTorrent's own download limits when they are lower than the queue limit. 0 means unlimited."""
+    keys = ('throttle.max_downloads.global', 'throttle.max_downloads.div')
+    result: dict[str, Any] = {'checked': False, 'updated': False, 'items': []}
+    raise_keys = []
+    for key, value in zip(keys, client.multicall([(key,) for key in keys])):
+        if isinstance(value, Fault):
+            result['items'].append({'key': key, 'error': value.faultString})
+            continue
+        current = int(value or 0)
+        result['checked'] = True
+        result['items'].append({'key': key, 'current': current, 'target': wanted})
+        if 0 < current < wanted:
+            raise_keys.append((key, current))
+    if not raise_keys:
+        return result
+    for (key, current), value in zip(raise_keys, client.multicall([(f'{key}.set', '', wanted) for key, _current in raise_keys])):
+        if isinstance(value, Fault):
+            result['items'].append({'key': f'{key}.set', 'error': value.faultString})
+        else:
+            result.update({'updated': True, 'current': current, 'new': wanted})
+    if result['updated']:
+        rtorrent.clear_status_meta_cache(profile_id)
+    return result
+
+
+def _batches(items: list[Any], size: int):
+    for offset in range(0, len(items), size):
+        yield items[offset:offset + size]
+
+
+def _execute(profile: dict, plan: dict[str, Any]) -> dict[str, Any]:
+    """Apply a plan. A connection failure ends the pass, but keeps what was already done."""
+    profile_id = int(profile['id'])
+    client = rtorrent.client_for(profile)
+    outcome: dict[str, Any] = {
+        'stopped': [], 'stalled_stopped': [], 'stop_failed': [], 'started': [], 'retried': [], 'start_failed': [],
+        'skipped': [], 'labels_failed': [], 'labels_restored': [], 'waiting_labeled': 0, 'rtorrent_cap': {}, 'error': '',
+    }
+
+    def stop(torrents: list[dict[str, Any]], label: str) -> None:
+        for batch in _batches([t['hash'] for t in torrents], STOP_BATCH_SIZE):
+            rtorrent.job_heartbeat()
+            for h, item in torrent_state.stop_many(client, batch, guard=_stop_guard, add_label=label).items():
+                if item.get('skipped'):
+                    outcome['skipped'].append({'hash': h, 'reason': item['skipped']})
+                elif item['ok']:
+                    outcome['stopped'].append(h)
+                    if label == SMART_QUEUE_STALLED_LABEL:
+                        outcome['stalled_stopped'].append(h)
+                else:
+                    outcome['stop_failed'].append({'hash': h, 'error': item.get('error') or 'stop rejected'})
+
+    def start(torrents: list[dict[str, Any]], bucket: str) -> None:
+        for batch in _batches([t['hash'] for t in torrents], START_BATCH_SIZE):
+            rtorrent.job_heartbeat()
+            for h, item in torrent_state.start_many(client, batch, guard=_start_guard).items():
+                if item.get('skipped'):
+                    outcome['skipped'].append({'hash': h, 'reason': item['skipped']})
+                elif item['ok']:
+                    outcome['started'].append(h)
+                    if bucket == 'retry':
+                        outcome['retried'].append(h)
+                else:
+                    outcome['start_failed'].append({'hash': h, 'error': item.get('error') or 'start rejected'})
+
+    try:
+        wanted_cap = plan['max_active'] if plan['mode'] != MODE_SURGE else len(plan['running']) + len(plan['start']) + len(plan['retry'])
+        if plan['start'] or plan['retry']:
+            outcome['rtorrent_cap'] = _raise_download_cap(client, max(plan['max_active'], wanted_cap), profile_id)
+        stop(plan['overflow'], SMART_QUEUE_LABEL)
+        stop(plan['replaced'], SMART_QUEUE_STALLED_LABEL)
+        # Start only into slots that are really free: a failed stop still occupies its slot.
+        missing_slots = len(outcome['stop_failed']) if plan['mode'] == MODE_FULL else 0
+        queue = [('start', t) for t in plan['start']] + [('retry', t) for t in plan['retry']]
+        queue = queue[:max(0, len(queue) - missing_slots)] if missing_slots else queue
+        start([t for kind, t in queue if kind == 'start'], 'start')
+        start([t for kind, t in queue if kind == 'retry'], 'retry')
+
+        changes: dict[str, tuple[set, set]] = {}
+        for t in plan['waiting']:
+            if not _has_label(t, SMART_QUEUE_LABEL) and not _has_label(t, SMART_QUEUE_STALLED_LABEL):
+                changes[t['hash']] = ({SMART_QUEUE_LABEL}, set())
+        changes.update(_leftover_labels(plan))
+        changed, failed = torrent_state.edit_labels(client, changes)
+        outcome['labels_failed'] = failed
+        outcome['waiting_labeled'] = sum(1 for h in changed if changes[h][0])
+        outcome['labels_restored'] = [h for h in changed if changes[h][1]]
+    except Exception as exc:
+        if not rtorrent.is_rtorrent_unavailable_error(exc):
+            raise
+        outcome['error'] = rtorrent.rtorrent_error_message(exc)
+    return outcome
+
+
+def _leftover_labels(plan: dict[str, Any]) -> dict[str, tuple[set, set]]:
+    """Find technical labels on torrents that no longer wait, for example after a start in another client."""
+    stopping = {t['hash'] for t in plan['overflow'] + plan['replaced']}
+    changes: dict[str, tuple[set, set]] = {}
+    for t in plan['running']:
+        if t['hash'] in stopping:
+            continue
+        remove = {SMART_QUEUE_LABEL} if _has_label(t, SMART_QUEUE_LABEL) else set()
+        if _has_label(t, SMART_QUEUE_STALLED_LABEL) and t['hash'] not in plan['timers']:
+            remove.add(SMART_QUEUE_STALLED_LABEL)
+        if remove:
+            changes[t['hash']] = (set(), remove)
+    for t in plan.get('finished') or []:
+        changes[t['hash']] = (set(), {SMART_QUEUE_LABEL, SMART_QUEUE_STALLED_LABEL})
+    return changes
+
+
+def _finished_with_labels(torrents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [t for t in torrents if _number(t, 'complete') and (_has_label(t, SMART_QUEUE_LABEL) or _has_label(t, SMART_QUEUE_STALLED_LABEL))]
+
+
+def _store_timers(profile_id: int, settings: dict[str, Any], plan: dict[str, Any], stopped: set[str]) -> None:
+    """Persist stalled timers; only timers that still count are kept."""
+    timer_key, now = stalled_timer_key(settings), utcnow()
+    with connect() as conn:
+        conn.execute('DELETE FROM smart_queue_stalled WHERE profile_id=?', (profile_id,))
+        conn.executemany(
+            'INSERT INTO smart_queue_stalled(profile_id,torrent_hash,first_stalled_at,updated_at,timer_key) VALUES(?,?,?,?,?)',
+            [(profile_id, h, datetime.fromtimestamp(first, timezone.utc).isoformat(timespec='seconds'), now, timer_key) for h, first in plan['timers'].items() if h not in stopped],
+        )
+
+
+def _store_outcome(profile_id: int, settings: dict[str, Any], torrents: list[dict[str, Any]], plan: dict[str, Any], holds: dict[str, dict], outcome: dict[str, Any]) -> None:
+    """Remember fresh starts, and when stalled or failing torrents may be tried again."""
+    now_ts, now = time.time(), utcnow()
+    retry_seconds = max(0, int(settings.get('stalled_retry_minutes') or 0)) * 60
+    grace = max(0, int(settings.get('start_grace_seconds') or 0))
+    known = {t['hash'] for t in torrents}
+    finished = {t['hash'] for t in torrents if _number(t, 'complete')}
+    parked = {t['hash'] for t in plan['parked']}
+    running = {t['hash'] for t in plan['running']}
+    rows: list[tuple] = []
+    for item in outcome['start_failed']:
+        previous = holds.get(item['hash'])
+        attempts = int(previous.get('attempts') or 0) + 1 if previous and previous.get('reason') == HOLD_START_FAILED else 1
+        delay = min(START_BACKOFF_MAX_SECONDS, START_BACKOFF_SECONDS * 2 ** min(10, attempts - 1))
+        rows.append((profile_id, item['hash'], HOLD_START_FAILED, attempts, now_ts + delay, str(item['error'])[:500], now))
+    for h in outcome['stalled_stopped']:
+        rows.append((profile_id, h, HOLD_STALLED, 1, now_ts + retry_seconds, '', now))
+    # Torrents parked by an older version, or labelled by hand, start waiting now.
+    for h in parked - set(holds) - set(outcome['started']):
+        rows.append((profile_id, h, HOLD_STALLED, 1, now_ts + retry_seconds, '', now))
+    gone = {
+        h for h, hold in holds.items()
+        if h not in known or h in finished or h in outcome['started'] or (hold.get('reason') == HOLD_STALLED and h not in parked)
+        or (hold.get('reason') == HOLD_START_NEXT and h in running)
+    }
+    with connect() as conn:
+        conn.executemany('DELETE FROM smart_queue_holds WHERE profile_id=? AND torrent_hash=?', [(profile_id, h) for h in gone])
+        conn.executemany(
+            'INSERT OR REPLACE INTO smart_queue_holds(profile_id,torrent_hash,reason,attempts,retry_at,message,updated_at) VALUES(?,?,?,?,?,?,?)', rows)
+        expired = datetime.fromtimestamp(now_ts - grace, timezone.utc).isoformat(timespec='seconds')
+        conn.execute('DELETE FROM smart_queue_start_grace WHERE profile_id=? AND started_at<=?', (profile_id, expired))
+        conn.executemany(
+            'INSERT OR REPLACE INTO smart_queue_start_grace(profile_id,torrent_hash,started_at,updated_at) VALUES(?,?,?,?)',
+            [(profile_id, h, now, now) for h in outcome['started']],
+        )
+
+
+_MODE_NAMES = {MODE_FULL: 'Smart Queue', MODE_REFILL: 'Cooldown refill', MODE_SURGE: 'Surge refill'}
+
+
+def _decision_text(plan: dict[str, Any], outcome: dict[str, Any]) -> str:
+    """One sentence that explains the pass, also when nothing happened."""
+    parts = []
+    if outcome['stopped']:
+        parts.append(f"stopped {len(outcome['stopped'])}")
+    if outcome['started']:
+        parts.append(f"started {len(outcome['started'])}")
+    if outcome['start_failed'] or outcome['stop_failed']:
+        parts.append(f"failed {len(outcome['start_failed']) + len(outcome['stop_failed'])}")
+    if outcome['error']:
+        parts.append(f"interrupted: {outcome['error']}")
+    if not parts:
+        if not plan['slots']:
+            parts.append(f"nothing to do, all slots are used ({len(plan['running'])}/{plan['max_active']})")
+        elif plan['held'] and not plan['ready']:
+            parts.append('nothing to start, all waiting torrents failed recently and will be retried later')
+        else:
+            parts.append('nothing to do, no torrent is waiting')
+    if plan['stalled']:
+        protected = len(plan['stalled']) - len(outcome['stalled_stopped'])
+        parts.append(f"stalled {len(plan['stalled'])}" + (f" ({protected} kept)" if protected else ''))
+    return f"{_MODE_NAMES[plan['mode']]}: {', '.join(parts)}"
+
+
+def _summary(settings: dict[str, Any], torrents: list[dict[str, Any]], plan: dict[str, Any], outcome: dict[str, Any]) -> dict[str, Any]:
+    mode = plan['mode']
+    active_after_stop = max(0, len(plan['running']) - len(outcome['stopped']))
+    return {
+        'decision': _decision_text(plan, outcome),
+        'mode': mode,
+        'cooldown_refill': mode == MODE_REFILL,
+        'surge_refill': mode == MODE_SURGE,
+        'checked': len(torrents),
+        'max_active_downloads': plan['max_active'],
+        'active_before': len(plan['running']),
+        'active_after_stop': active_after_stop,
+        'active_after_expected': active_after_stop + len(outcome['started']),
+        'active_transferring_count': sum(1 for t in plan['running'] if _number(t, 'down_rate') or _number(t, 'up_rate')),
+        'available_slots': plan['slots'],
+        'candidates': len(plan['candidates']),
+        'held_after_failure': len(plan['held']),
+        'over_limit': plan['over_limit'],
+        'stopped': outcome['stopped'],
+        'started': outcome['started'],
+        'retried': outcome['retried'],
+        'stop_failed': outcome['stop_failed'],
+        'start_failed': outcome['start_failed'],
+        'skipped': outcome['skipped'],
+        'stalled_detected': len(plan['stalled']),
+        'stalled_stopped': len(outcome['stalled_stopped']),
+        'stalled_labeled': outcome['stalled_stopped'],
+        'protected_stalled': max(0, len(plan['stalled']) - len(outcome['stalled_stopped'])),
+        'stalled_parked': len(plan['parked']),
+        'start_grace_protected': len(plan['protected_grace']),
+        'checking': plan['checking'],
+        'waiting_labeled': len(plan['waiting']),
+        'labels_restored': outcome['labels_restored'],
+        'labels_failed': outcome['labels_failed'],
+        'excluded': plan['excluded'],
+        'rtorrent_cap': outcome['rtorrent_cap'],
+        'error': outcome['error'],
+    }
+
+
+def _due_mode(settings: dict[str, Any], force: bool) -> str:
+    """Return which pass is due now, or '' when Smart Queue has to wait."""
+    if force:
+        return MODE_FULL
+    if int(settings.get('surge_refill_enabled') or 0) and not surge_refill_remaining(settings):
+        return MODE_SURGE
+    if not cooldown_remaining(settings):
+        return MODE_FULL
+    if int(settings.get('refill_enabled') or 0) and not refill_remaining(settings):
+        return MODE_REFILL
+    return ''
+
+
+def _should_disable_when_idle(settings: dict[str, Any], torrents: list[dict[str, Any]], plan: dict[str, Any]) -> bool:
+    # An empty list is more likely rTorrent loading its session than a finished queue.
+    return bool(int(settings.get('auto_stop_idle') or 0) and torrents and not plan['running'] and not plan['candidates']
+                and not plan['parked'] and not plan['checking'])
+
+
+def _disable_when_idle(profile_id: int, torrents: list[dict[str, Any]], plan: dict[str, Any]) -> dict[str, Any]:
+    with connect() as conn:
+        conn.execute('UPDATE smart_queue_settings SET enabled=0, last_run_at=?, updated_at=? WHERE profile_id=?', (utcnow(), utcnow(), profile_id))
+    message = 'Smart Queue was switched off, because no download is active or waiting.'
+    add_history(profile_id, 'auto_stopped_idle', [], [], len(torrents), {
+        'decision': message, 'enabled': False, 'checked': len(torrents), 'active_before': 0, 'max_active_downloads': plan['max_active'],
+    })
+    return {'ok': True, 'enabled': False, 'auto_stopped_idle': True, 'stopped': [], 'started': [], 'checked': len(torrents),
+            'settings': get_settings(profile_id), 'message': message}
+
+
+def _check_disabled(profile: dict, cleanup: bool, snapshot: list[dict[str, Any]] | None) -> dict[str, Any]:
+    profile_id = int(profile['id'])
+    restored: list[str] = []
+    if cleanup:
+        labelled = [t for t in load_torrents(profile, snapshot) if _has_label(t, SMART_QUEUE_LABEL)]
+        if labelled:
+            restored, _failed = torrent_state.edit_labels(rtorrent.client_for(profile), {t['hash']: (set(), {SMART_QUEUE_LABEL}) for t in labelled})
+    _record_disabled_waiting_once(profile_id, 0, {'labels_restored': restored})
+    return {'ok': True, 'enabled': False, 'stopped': [], 'started': [], 'labels_restored': restored, 'message': 'Smart Queue disabled, waiting for start'}
+
+
+def start_next(profile_id: int, hashes: list[str], wanted: bool = True) -> dict[str, Any]:
+    """Put waiting torrents at the front of the queue, or back in their normal place."""
+    wanted_hashes = list(dict.fromkeys(hashes))
+    if not wanted:
+        with connect() as conn:
+            conn.executemany('DELETE FROM smart_queue_holds WHERE profile_id=? AND torrent_hash=? AND reason=?', [(profile_id, h, HOLD_START_NEXT) for h in wanted_hashes])
+        return {'changed': wanted_hashes, 'skipped': []}
+    from .torrent_cache import torrent_cache
+
+    excluded = _excluded_hashes(profile_id)
+    waiting = {t['hash'] for t in torrent_cache.snapshot(profile_id) if t.get('hash') and t['hash'] not in excluded and is_waiting_download(t)}
+    changed = [h for h in wanted_hashes if h in waiting]
+    now_ts, now = time.time(), utcnow()
+    with connect() as conn:
+        conn.executemany(
+            'INSERT OR REPLACE INTO smart_queue_holds(profile_id,torrent_hash,reason,attempts,retry_at,message,updated_at) VALUES(?,?,?,?,?,?,?)',
+            # The small step keeps the order in which the torrents were given.
+            [(profile_id, h, HOLD_START_NEXT, 0, now_ts + index / 1000, '', now) for index, h in enumerate(changed)],
+        )
+    return {'changed': changed, 'skipped': [h for h in wanted_hashes if h not in waiting]}
+
+
+def queue_status(profile_id: int) -> dict[str, Any]:
+    """Explain the queue as it is now: who uses the slots, who is next, and why the others wait.
+
+    It uses the poller snapshot and the same plan as a real pass, so it never asks rTorrent for anything.
+    """
+    from . import download_planner
+    from .torrent_cache import torrent_cache
+
+    now_ts = time.time()
+    settings = get_settings(profile_id)
+    context = load_context(profile_id, settings, now_ts)
+    plan = build_plan(settings, torrent_cache.snapshot(profile_id), context, now_ts=now_ts)
+    holds = context['holds']
+    hashes = {key: {t['hash'] for t in plan[key]} for key in ('overflow', 'replaced', 'stalled')}
+    warming = {t['hash']: t['seconds_until_stalled'] for t in plan['warming']}
+
+    def row(t: dict[str, Any], **extra: Any) -> dict[str, Any]:
+        return {**{key: t.get(key) for key in ('hash', 'name', 'progress', 'size', 'down_rate', 'seeds', 'peers', 'priority')}, **extra}
+
+    def running_row(t: dict[str, Any]) -> dict[str, Any]:
+        h = t['hash']
+        if h in hashes['overflow']:
+            return row(t, why='over_limit')
+        if h in hashes['replaced']:
+            return row(t, why='stalled_replaced')
+        if h in hashes['stalled']:
+            return row(t, why='stalled_kept')
+        if h in warming:
+            return row(t, why='no_progress', seconds=warming[h])
+        return row(t, why='fresh' if h in context['grace'] and not _number(t, 'down_rate') else 'downloading')
+
+    def hold_row(t: dict[str, Any]) -> dict[str, Any]:
+        hold = holds.get(t['hash']) or {}
+        return row(t, seconds=max(0, int(float(hold.get('retry_at') or 0) - now_ts)) if hold else None, message=hold.get('message') or t.get('message') or '')
+
+    running = sorted(plan['running'], key=lambda t: (-_number(t, 'down_rate'), -progress_value(t), t['hash']))
+    parked = sorted(plan['parked'], key=lambda t: (float((holds.get(t['hash']) or {}).get('retry_at') or 2**62), t['hash']))
+    return {
+        'loaded': torrent_cache.age_seconds(profile_id) is not None,
+        'enabled': bool(int(settings.get('enabled') or 0)),
+        'planner_reasons': download_planner.downloads_blocked(profile_id),
+        'max_active': plan['max_active'],
+        'counts': {'running': len(running), 'next': len(plan['ready']), 'failed': len(plan['held']), 'stalled': len(parked),
+                   'checking': plan['checking'], 'excluded': plan['excluded']},
+        'stalled_retry': bool(int(settings.get('stalled_retry_minutes') or 0)),
+        'running': [running_row(t) for t in running[:STATUS_LIST_LIMIT]],
+        'next': [row(t, asked=(holds.get(t['hash']) or {}).get('reason') == HOLD_START_NEXT) for t in plan['ready'][:STATUS_LIST_LIMIT]],
+        'failed': [hold_row(t) for t in plan['held'][:STATUS_LIST_LIMIT]],
+        'stalled': [hold_row(t) for t in parked[:STATUS_LIST_LIMIT]],
+        **_timing(settings),
+    }
 
 
 def dry_run(profile: dict | None = None, user_id: int | None = None, data: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Return a read-only Smart Queue execution plan without mixing simulation code into live queue logic."""
-    # Note: Smart Queue Simulation lives in its own module; this wrapper preserves the public service API.
+    """Return the plan for the current torrents and unsaved settings without changing anything."""
     from . import smart_queue_simulation
 
     return smart_queue_simulation.dry_run(profile=profile, user_id=user_id, data=data)
 
 
-
-def surge_refill_remaining(settings: dict[str, Any]) -> int:
-    """Return seconds until the next over-cap Surge refill may run."""
-    # Note: Surge refill has its own timer because it intentionally starts more torrents than the normal cap.
-    if not int(settings.get('surge_refill_enabled') or 0):
-        return 0
-    minutes = int(settings.get('surge_refill_interval_minutes') or 0)
-    if minutes <= 0:
-        return 0
-    last = _ts(settings.get('last_surge_refill_at'))
-    if not last:
-        return 0
-    return max(0, int((last + minutes * 60) - time.time()))
-
-
-def _mark_surge_refill_run(profile_id: int, user_id: int) -> None:
-    # Note: The over-cap refill timer is updated even when no candidates are found, preventing tight retry loops.
-    with connect() as conn:
-        conn.execute('UPDATE smart_queue_settings SET last_surge_refill_at=?, updated_at=? WHERE profile_id=?', (utcnow(), utcnow(), profile_id))
-
-
-def _surge_refill_over_limit(profile: dict, settings: dict[str, Any], profile_id: int, user_id: int, torrents_snapshot: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    """Start a large user-defined batch above the Smart Queue cap, then let normal checks drain it."""
-    # Note: Surge refill never raises max_active_downloads; it only overfills once per configured interval.
-    torrents = _smart_queue_torrents(profile, torrents_snapshot)
-    user_excluded = _excluded_hashes(profile_id, user_id)
-    max_active = max(1, int(settings.get('max_active_downloads') or 5))
-    batch_size = max(1, int(settings.get('surge_refill_batch_size') or 2000))
-    stalled_label_hashes = {str(t.get('hash') or '') for t in torrents if _has_stalled_label(str(t.get('label') or '')) and t.get('hash')}
-    downloading = [
-        t for t in torrents
-        if _is_running_download_slot(t)
-        and str(t.get('hash') or '') not in user_excluded
-    ]
-    stopped = [
-        t for t in torrents
-        if str(t.get('hash') or '') not in user_excluded
-        and str(t.get('hash') or '') not in stalled_label_hashes
-        and _is_waiting_download_candidate(t, True)
-        and not _is_running_download_slot(t)
-    ]
-    if int(settings.get('auto_stop_idle') or 0) and not downloading and not stopped:
-        idle_details = {
-            'decision': 'Smart Queue auto-stopped during Surge refill: no active or waiting downloads',
-            'enabled': False,
-            'auto_stop_idle': True,
-            'surge_refill': True,
-            'checked': len(torrents),
-            'active_before': 0,
-            'active_after_stop': 0,
-            'active_after_expected': 0,
-            'max_active_downloads': max_active,
-            'surge_refill_batch_size': batch_size,
-            'over_limit': 0,
-            'stopped': [],
-            'started': [],
-            'start_requested': [],
-            'stalled_detected': 0,
-            'stalled_stopped': 0,
-            'protected_stalled': 0,
-            'excluded': len(user_excluded),
-            'excluded_stalled': len(stalled_label_hashes),
-        }
-        _mark_surge_refill_run(profile_id, user_id)
-        _diagnostics_write('smart_queue.surge_refill_idle', {'profile_id': profile_id, 'checked': len(torrents)}, idle_details)
-        return _disable_when_idle(profile_id, user_id, torrents, idle_details)
-
-    startable_stopped, source_skipped = _split_start_candidates(stopped)
-    prefer_partial_progress = bool(int(settings.get('prefer_partial_progress', 1) or 0))
-    candidates = sorted(
-        startable_stopped,
-        key=lambda t: _start_candidate_sort_key(t, prefer_partial_progress),
-        reverse=True,
-    )
-    c = rtorrent.client_for(profile)
-    rtorrent_cap = _ensure_rtorrent_download_cap(c, max(max_active, len(downloading) + batch_size), profile_id)
-    label_failed: list[str] = []
-    to_start = candidates[:batch_size]
-    to_label_waiting = candidates[batch_size:]
-
-    for t in to_label_waiting:
-        h = str(t.get('hash') or '')
-        if not h:
-            continue
-        try:
-            if not _mark_auto_stopped(c, profile_id, t):
-                label_failed.append(h)
-        except Exception:
-            label_failed.append(h)
-
-    start_summary = _start_and_verify_downloads(c, profile_id, to_start)
-    active_verified = start_summary['active_verified']
-    start_pending_confirmation = start_summary.get('start_pending_confirmation', [])
-    start_failed = start_summary['start_failed']
-    start_requested = start_summary['start_requested']
-    start_results = start_summary['start_results']
-    _record_start_grace(profile_id, start_requested)
-    for h in start_requested:
-        _restore_auto_label(c, profile_id, h, None)
-        try:
-            rtorrent.clear_post_check_download_label(c, h, None)
-        except Exception:
-            label_failed.append(h)
-
-    keep_labels = (
-        {str(t.get('hash') or '') for t in to_label_waiting}
-        | {str(t.get('hash') or '') for t in stopped if _has_smart_queue_label(str(t.get('label') or '')) and str(t.get('hash') or '') not in set(start_requested)}
-    )
-    restored = _cleanup_auto_labels(c, profile_id, torrents, keep_labels, True)
-    active_transferring = sum(1 for t in downloading if int(t.get('down_rate') or 0) > 0 or int(t.get('up_rate') or 0) > 0)
-    active_rtorrent = sum(1 for t in downloading if int(t.get('active') or 0))
-    active_state = sum(1 for t in downloading if int(t.get('state') or 0))
-    active_after_expected = len(downloading) + len(start_requested)
-    over_limit_expected = max(0, active_after_expected - max_active)
-    if start_requested:
-        decision = f'Surge refill requested {len(start_requested)} over-cap start(s); normal checks will drain overflow'
-        blocked_reason = ''
-    elif not candidates:
-        decision = 'Surge refill skipped: no stopped candidates available'
-        blocked_reason = 'no_candidates'
-    else:
-        decision = 'Surge refill ran but rTorrent did not confirm new starts yet'
-        blocked_reason = 'start_not_confirmed'
-    details = {
-        'decision': decision,
-        'blocked_reason': blocked_reason,
-        'enabled': bool(settings.get('enabled')),
-        'surge_refill': True,
-        'surge_refill_interval_minutes': int(settings.get('surge_refill_interval_minutes') or 0),
-        'surge_refill_batch_size': batch_size,
-        'active_before': len(downloading),
-        'active_after_expected': active_after_expected,
-        'active_transferring_count': active_transferring,
-        'active_rtorrent_count': active_rtorrent,
-        'active_state_count': active_state,
-        'max_active_downloads': max_active,
-        'over_limit': over_limit_expected,
-        'candidates': len(candidates),
-        'started_planned': len(to_start),
-        'waiting_labeled': len(to_label_waiting),
-        'start_requested': start_requested,
-        'start_results': start_results,
-        'active_verified_count': len(active_verified),
-        'pending_confirmation_count': len(start_pending_confirmation),
-        'start_pending_confirmation': start_pending_confirmation,
-        'start_failed': start_failed,
-        'labels_failed': label_failed,
-        'labels_restored': restored,
-        'start_source_skipped': len(source_skipped),
-        'rtorrent_cap_updated': bool(rtorrent_cap.get('updated')),
-        'rtorrent_cap': rtorrent_cap,
-        'excluded': len(user_excluded),
-        'excluded_stalled': len(stalled_label_hashes),
-    }
-    _diagnostics_write(
-        'smart_queue.surge_refill',
-        {
-            'profile_id': profile_id,
-            'checked': len(torrents),
-            'active_before': len(downloading),
-            'active_after_expected': active_after_expected,
-            'max_active_downloads': max_active,
-            'over_limit': over_limit_expected,
-            'batch_size': batch_size,
-            'candidates': len(candidates),
-            'requested': len(start_requested),
-            'verified': len(active_verified),
-            'pending': len(start_pending_confirmation),
-            'start_failed': len(start_failed),
-            'waiting_labeled': len(to_label_waiting),
-            'blocked_reason': blocked_reason,
-            'rtorrent_cap_updated': bool(rtorrent_cap.get('updated')),
-        },
-        {
-            'rtorrent_cap': rtorrent_cap,
-            'settings': {
-                'surge_refill_interval_minutes': int(settings.get('surge_refill_interval_minutes') or 0),
-                'surge_refill_batch_size': batch_size,
-                'prefer_partial_progress': prefer_partial_progress,
-            },
-            'to_start': _diagnostics_torrents(to_start),
-            'to_label_waiting': _diagnostics_torrents(to_label_waiting),
-            'source_skipped': _diagnostics_torrents(source_skipped),
-            'pending_confirmation': _diagnostics_sample(start_pending_confirmation),
-            'start_failed': _diagnostics_sample(start_failed),
-            'labels_failed': _diagnostics_sample(label_failed),
-        },
-    )
-    _mark_surge_refill_run(profile_id, user_id)
-    add_history(profile_id, 'surge_refill', [], start_requested, len(torrents), details, user_id)
-    settings = get_settings(profile_id, user_id)
-    return {
-        'ok': True,
-        'enabled': bool(settings.get('enabled')),
-        'surge_refill': True,
-        'cooldown_skipped': True,
-        'refill_mode': _refill_mode(settings),
-        'refill_remaining_seconds': refill_remaining(settings),
-        'surge_refill_remaining_seconds': surge_refill_remaining(settings),
-        'paused': [],
-        'resumed': start_requested,
-        'stopped': [],
-        'started': start_requested,
-        'start_requested': start_requested,
-        'start_batch_size': start_summary['start_batch_size'],
-        'start_verify_attempts': start_summary['start_verify_attempts'],
-        'start_verify_delay_seconds': start_summary['start_verify_delay_seconds'],
-        'waiting_labeled': len(to_label_waiting),
-        'labels_restored': restored,
-        'labels_failed': label_failed,
-        'start_failed': start_failed,
-        'start_no_effect': start_summary['start_no_effect'],
-        'start_pending_confirmation': start_pending_confirmation,
-        'active_verified': active_verified,
-        'active_before': len(downloading),
-        'active_after_expected': active_after_expected,
-        'over_limit': over_limit_expected,
-        'active_transferring_count': active_transferring,
-        'active_rtorrent_count': active_rtorrent,
-        'active_state_count': active_state,
-        'blocked_reason': blocked_reason,
-        'start_source_skipped': len(source_skipped),
-        'checked': len(torrents),
-        'excluded': len(user_excluded),
-        'settings': settings,
-    }
-
-def mark_run(profile_id: int, user_id: int | None = None) -> None:
-    user_id = user_id or default_user_id()
-    with connect() as conn:
-        conn.execute('UPDATE smart_queue_settings SET last_run_at=?, updated_at=? WHERE profile_id=?', (utcnow(), utcnow(), profile_id))
-
-def _disable_when_idle(profile_id: int, user_id: int, torrents: list[dict[str, Any]], details: dict[str, Any]) -> dict[str, Any]:
-    # Note: Auto-stop is intentionally profile-scoped and only flips the Smart Queue enabled flag; saved thresholds remain intact.
-    now = utcnow()
-    with connect() as conn:
-        conn.execute('UPDATE smart_queue_settings SET enabled=0, last_run_at=?, updated_at=? WHERE profile_id=?', (now, now, profile_id))
-    add_history(profile_id, 'auto_stopped_idle', [], [], len(torrents), details, user_id)
-    settings = get_settings(profile_id, user_id)
-    return {'ok': True, 'enabled': False, 'auto_stopped_idle': True, 'paused': [], 'resumed': [], 'stopped': [], 'started': [], 'checked': len(torrents), 'settings': settings, 'message': 'Smart Queue stopped because there is no active or waiting work.'}
-
 def check(profile: dict | None = None, user_id: int | None = None, force: bool = False, cleanup_disabled: bool = True, torrents_snapshot: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    # Note: Target overflow always uses lowest-progress ranking; the dedicated setting decides whether it is enforced in one pass or shares the stop batch limit.
+    """Run the pass that is due. ``force`` is the manual check and ignores cooldowns and the enabled switch."""
     profile = profile or active_profile()
     if not profile:
         return {'ok': False, 'error': 'No active rTorrent profile'}
-    user_id = user_id or default_user_id()
     profile_id = int(profile['id'])
-    settings = get_settings(profile_id, user_id)
-    remaining = cooldown_remaining(settings)
-    if not force and int(settings.get('enabled') or 0) and int(settings.get('surge_refill_enabled') or 0) and not surge_refill_remaining(settings):
-        try:
-            return _surge_refill_over_limit(profile, settings, profile_id, user_id, torrents_snapshot)
-        except Exception as exc:
-            return {'ok': True, 'enabled': True, 'surge_refill': False, 'settings': settings, 'error': str(exc)}
-    if remaining and not force:
-        if int(settings.get('enabled') or 0):
-            refill_wait = refill_remaining(settings)
-            if not int(settings.get('refill_enabled') or 0):
-                return {'ok': True, 'enabled': True, 'cooldown_skipped': True, 'cooldown_refill': False, 'refill_disabled': True, 'cooldown_remaining_seconds': remaining, 'surge_refill_remaining_seconds': surge_refill_remaining(settings), 'settings': settings}
-            if refill_wait:
-                return {'ok': True, 'enabled': True, 'cooldown_skipped': True, 'cooldown_refill': False, 'refill_wait_seconds': refill_wait, 'cooldown_remaining_seconds': remaining, 'surge_refill_remaining_seconds': surge_refill_remaining(settings), 'settings': settings}
-            try:
-                # Note: Cooldown still blocks the full Smart Queue pass, but configured refill may fill free slots safely.
-                refill = _refill_underfilled_queue(profile, settings, profile_id, user_id, torrents_snapshot)
-                refill['cooldown_remaining_seconds'] = remaining
-                return refill
-            except Exception as exc:
-                return {'ok': True, 'enabled': True, 'cooldown_skipped': True, 'cooldown_refill': False, 'cooldown_remaining_seconds': remaining, 'settings': settings, 'error': str(exc)}
-        return {'ok': True, 'enabled': bool(settings.get('enabled')), 'cooldown_skipped': True, 'cooldown_remaining_seconds': remaining, 'surge_refill_remaining_seconds': surge_refill_remaining(settings), 'settings': settings}
-    if not force and not int(settings.get('enabled') or 0):
-        restored: list[str] = []
-        if cleanup_disabled:
-            try:
-                # Note: Optional maintenance cleanup is intentionally separated from the disabled queue status path.
-                torrents = _smart_queue_torrents(profile, torrents_snapshot)
-                restored = _cleanup_auto_labels(rtorrent.client_for(profile), profile_id, torrents, set(), True)
-            except Exception:
-                restored = []
-        # Note: Disabled checks are frequent poller passes; record only the first waiting-state row.
-        disabled_log_recorded = _record_disabled_waiting_once(profile_id, user_id, {'labels_restored': restored, 'cleanup_disabled': bool(cleanup_disabled)})
-        return {'ok': True, 'enabled': False, 'paused': [], 'resumed': [], 'stopped': [], 'started': [], 'labels_restored': restored, 'disabled_log_recorded': disabled_log_recorded, 'cleanup_skipped': not bool(cleanup_disabled), 'message': 'Smart Queue disabled, waiting for start'}
+    lock = _profile_lock(profile_id)
+    if not lock.acquire(timeout=MANUAL_CHECK_LOCK_TIMEOUT if force else 0):
+        message = 'Another Smart Queue check is still running'
+        return {'ok': not force, 'enabled': True, 'busy': True, 'stopped': [], 'started': [], **({'error': message} if force else {'message': message})}
+    try:
+        return _check_locked(profile, user_id or default_user_id(), force, cleanup_disabled, torrents_snapshot)
+    finally:
+        lock.release()
 
-    torrents = _smart_queue_torrents(profile, torrents_snapshot)
-    # Note: Stalled labels block automatic starting only; a manually started Stalled item still counts as a running slot.
-    stalled_label_hashes = {str(t.get('hash') or '') for t in torrents if _has_stalled_label(str(t.get('label') or '')) and t.get('hash')}
-    user_excluded = _excluded_hashes(profile_id, user_id)
-    manage_stopped = True
 
-    # Note: Count every started incomplete torrent, including items started manually and items with old Smart Queue labels.
-    downloading = [
-        t for t in torrents
-        if _is_running_download_slot(t)
-        and str(t.get('hash') or '') not in user_excluded
-    ]
-    # Note: Waiting candidates are stopped queue holds only; Stalled labels are not auto-started again.
-    stopped = [
-        t for t in torrents
-        if str(t.get('hash') or '') not in user_excluded
-        and str(t.get('hash') or '') not in stalled_label_hashes
-        and _is_waiting_download_candidate(t, manage_stopped)
-        and not _is_running_download_slot(t)
-    ]
-    manual_labeled_running = [
-        str(t.get('hash') or '') for t in downloading
-        if str(t.get('hash') or '') and _has_smart_queue_label(str(t.get('label') or ''))
-    ]
-    if int(settings.get('auto_stop_idle') or 0) and not downloading and not stopped:
-        idle_details = {
-            'decision': 'Smart Queue auto-stopped: no active or waiting downloads',
-            'enabled': False,
-            'auto_stop_idle': True,
-            'checked': len(torrents),
-            'active_before': 0,
-            'active_after_stop': 0,
-            'active_after_expected': 0,
-            'max_active_downloads': max(1, int(settings.get('max_active_downloads') or 5)),
-            'over_limit': 0,
-            'stopped': [],
-            'started': [],
-            'start_requested': [],
-            'active_verified_count': 0,
-            'pending_confirmation_count': 0,
-            'stalled_detected': 0,
-            'stalled_stopped': 0,
-            'protected_stalled': 0,
-            'excluded': len(user_excluded),
-            'excluded_stalled': len(stalled_label_hashes),
-        }
-        _diagnostics_write('smart_queue.auto_stopped_idle', {'profile_id': profile_id, 'checked': len(torrents)}, idle_details)
-        return _disable_when_idle(profile_id, user_id, torrents, idle_details)
-    min_speed = int(settings.get('min_speed_bytes') or 0)
-    min_seeds = int(settings.get('min_seeds') or 0)
-    min_peers = int(settings.get('min_peers') or 0)
-    ignore_seed_peer = bool(int(settings.get('ignore_seed_peer') or 0))
-    ignore_speed = bool(int(settings.get('ignore_speed') or 0))
-    stalled_seconds = int(settings.get('stalled_seconds') or 300)
-    stop_batch_size = max(1, int(settings.get('stop_batch_size') or 50))
-    enforce_active_limit_immediately = bool(int(settings.get('enforce_active_limit_immediately', 1)))
-    start_grace_seconds = max(0, int(settings.get('start_grace_seconds') or 0))
-    protect_active_below_cap = bool(int(settings.get('protect_active_below_cap', 1) or 0))
-    timer_key = _stalled_timer_key(min_speed, min_seeds, min_peers, stalled_seconds, ignore_seed_peer, ignore_speed)
-    now = utcnow()
-    now_ts = datetime.now(timezone.utc).timestamp()
-    start_grace_hashes = _load_active_start_grace(profile_id, start_grace_seconds, now_ts)
-    stalled: list[dict[str, Any]] = []
-    stop_eligible: list[dict[str, Any]] = []
-    # Note: Toast diagnostics count active torrents whose ignored criteria would otherwise match during this check.
-    ignored_seed_peer_count = 0
-    ignored_speed_count = 0
+def _check_locked(profile: dict, user_id: int, force: bool, cleanup_disabled: bool, snapshot: list[dict[str, Any]] | None) -> dict[str, Any]:
+    from . import download_planner
 
-    snapshot_activity_protected: list[str] = []
-    snapshot_activity_protected_hashes: set[str] = set()
+    profile_id = int(profile['id'])
+    settings = get_settings(profile_id)
+    enabled = bool(int(settings.get('enabled') or 0))
+    if not enabled and not force:
+        return _check_disabled(profile, cleanup_disabled, snapshot)
+    idle = {'ok': True, 'enabled': enabled, 'stopped': [], 'started': [], 'settings': settings}
+    mode = _due_mode(settings, force)
+    if not mode:
+        return {**idle, 'cooldown_skipped': True, **_timing(settings)}
+    blocked = download_planner.downloads_blocked(profile_id)
+    if blocked:
+        # The schedule wins: starting torrents now would undo the pause a moment after it was made.
+        return {**idle, 'planner_paused': True, 'planner_reasons': blocked, **_timing(settings),
+                'message': f"Download Planner has paused downloads ({', '.join(blocked)}); Smart Queue waits."}
 
-    with connect() as conn:
-        for t in downloading:
-            # Note: Ignore switches keep matching criteria from advancing stalled cleanup while preserving diagnostics.
-            if ignore_seed_peer and (int(t.get('seeds') or 0) <= max(0, int(min_seeds or 0)) or (min_peers > 0 and int(t.get('peers') or 0) <= max(0, int(min_peers or 0)))):
-                ignored_seed_peer_count += 1
-            if ignore_speed and int(t.get('down_rate') or 0) <= max(0, int(min_speed or 0)):
-                ignored_speed_count += 1
-            is_stalled = _is_stalled_download(t, min_speed, min_seeds, min_peers, stalled_seconds, ignore_seed_peer, ignore_speed)
-            # Note: Keep the weak-activity count for diagnostics; hard-limit enforcement no longer depends on it.
-            if _is_low_activity_download(t, min_speed, min_seeds, min_peers, stalled_seconds, ignore_seed_peer, ignore_speed):
-                stop_eligible.append(t)
-            h = str(t.get('hash') or '')
-            if not h:
-                continue
-            if h in start_grace_hashes:
-                # Note: Fresh queue starts get time to announce/connect before stalled logic may stop them.
-                conn.execute('DELETE FROM smart_queue_stalled WHERE profile_id=? AND torrent_hash=?', (profile_id, h))
-                continue
-            if is_stalled:
-                row = conn.execute('SELECT first_stalled_at, timer_key FROM smart_queue_stalled WHERE profile_id=? AND torrent_hash=?', (profile_id, h)).fetchone()
-                if row and str(row.get('timer_key') or '') == timer_key:
-                    conn.execute('UPDATE smart_queue_stalled SET updated_at=? WHERE profile_id=? AND torrent_hash=?', (now, profile_id, h))
-                    first = row['first_stalled_at']
-                else:
-                    # Note: A changed stalled rule starts a fresh timer, so old rows cannot instantly mark torrents as Stalled.
-                    first = now
-                    conn.execute('INSERT OR REPLACE INTO smart_queue_stalled(profile_id,torrent_hash,first_stalled_at,updated_at,timer_key) VALUES(?,?,?,?,?)', (profile_id, h, first, now, timer_key))
-                if now_ts - _ts(first) >= stalled_seconds:
-                    stalled.append(t)
-            else:
-                conn.execute('DELETE FROM smart_queue_stalled WHERE profile_id=? AND torrent_hash=?', (profile_id, h))
+    torrents = load_torrents(profile, snapshot)
+    context = load_context(profile_id, settings, time.time())
+    plan = build_plan(settings, torrents, context, mode=mode)
+    plan['finished'] = _finished_with_labels(torrents)
+    if enabled and _should_disable_when_idle(settings, torrents, plan):
+        return _disable_when_idle(profile_id, torrents, plan)
 
-    # Note: Start candidates are not filtered by seeds/peers because those counts may be stale before announce.
-    startable_stopped, source_skipped = _split_start_candidates(stopped)
-    prefer_partial_progress = bool(int(settings.get('prefer_partial_progress', 1) or 0))
-    candidates = sorted(
-        startable_stopped,
-        key=lambda t: _start_candidate_sort_key(t, prefer_partial_progress),
-        reverse=True,
-    )
-    max_active = max(1, int(settings.get('max_active_downloads') or 5))
-    stalled_hashes = {str(t.get('hash') or '') for t in stalled}
-
-    # Note: The configured active target is enforced from the least-progressed downloads, regardless of current transfer activity.
-    # Immediate mode drains the whole overflow in one pass; compatibility mode spreads it across Max stops per check.
-    over_limit = max(0, len(downloading) - max_active)
-    hard_limit_rank = sorted(
-        downloading,
-        key=lambda t: (
-            _progress_value(t),
-            0 if str(t.get('hash') or '') in stalled_hashes else 1,
-            int(t.get('down_rate') or 0),
-            int(t.get('seeds') or 0),
-            int(t.get('peers') or 0),
-            str(t.get('hash') or ''),
-        ),
-    )
-    capped_over_limit = min(over_limit, len(hard_limit_rank))
-    # Note: The dedicated switch controls whether target overflow bypasses Max stops per check; ranking always keeps lowest-progress torrents first.
-    hard_limit_stop_count = capped_over_limit if enforce_active_limit_immediately else min(capped_over_limit, stop_batch_size)
-    to_stop: list[dict[str, Any]] = hard_limit_rank[:hard_limit_stop_count]
-    hard_limit_stop_hashes = {str(t.get('hash') or '') for t in to_stop if str(t.get('hash') or '')}
-    stop_hashes = set(hard_limit_stop_hashes)
-    # Note: When immediate enforcement is disabled, overflow consumes the same stop budget as stalled replacements.
-    remaining_stop_budget = stop_batch_size if enforce_active_limit_immediately else max(0, stop_batch_size - len(hard_limit_stop_hashes))
-    free_slots_before_stop = max(0, max_active - len(downloading))
-    replacement_capacity = max(0, len(candidates) - free_slots_before_stop)
-    stalled_replacement_allowed = not (protect_active_below_cap and len(downloading) < max_active and over_limit == 0)
-    stalled_replacement_limit = min(remaining_stop_budget, replacement_capacity) if stalled_replacement_allowed else 0
-
-    # Note: Stalled downloads are replaced gradually. With protection enabled, below-cap checks refill first
-    # and postpone stalled cleanup until the active count reaches the configured cap or overflows it.
-    for t in stalled:
-        if stalled_replacement_limit <= 0:
-            break
-        h = str(t.get('hash') or '')
-        if h and h not in stop_hashes:
-            to_stop.append(t)
-            stop_hashes.add(h)
-            stalled_replacement_limit -= 1
-
-    protected_stalled = max(0, len(stalled) - len([h for h in stop_hashes if h in stalled_hashes]))
-
-    c = rtorrent.client_for(profile)
-    rtorrent_cap = _ensure_rtorrent_download_cap(c, max_active, profile_id)
-    for t in downloading:
-        h = str(t.get('hash') or '')
-        if not h or not _has_stalled_label(str(t.get('label') or '')):
-            continue
-        if _has_recent_transfer_activity(t, stalled_seconds):
-            # Note: Clear stale Stalled state for active transfers, but hard-limit selections still have to leave the queue.
-            if h not in hard_limit_stop_hashes:
-                snapshot_activity_protected.append(h)
-                snapshot_activity_protected_hashes.add(h)
-            _clear_stalled_label(c, h, str(t.get('label') or ''))
-            with connect() as conn:
-                conn.execute('DELETE FROM smart_queue_stalled WHERE profile_id=? AND torrent_hash=?', (profile_id, h))
-    stopped_by_queue: list[str] = []
-    started_by_queue: list[str] = []
-    label_failed: list[str] = []
-    stalled_labeled: list[str] = []
-    stop_failed: list[dict[str, str]] = []
-    start_failed: list[dict[str, str]] = []
-    start_no_effect: list[dict[str, Any]] = []
-    start_requested: list[str] = []
-    start_results: list[dict[str, Any]] = []
-
-    for t in to_stop:
-        h = str(t.get('hash') or '')
-        is_hard_limit_stop = h in hard_limit_stop_hashes
-        try:
-            if not h or (h in snapshot_activity_protected_hashes and not is_hard_limit_stop):
-                continue
-            if not is_hard_limit_stop and _has_recent_transfer_activity(t, stalled_seconds):
-                # Note: Recent activity protects only optional stalled cleanup; hard-cap enforcement must still reach the configured target.
-                snapshot_activity_protected.append(h)
-                snapshot_activity_protected_hashes.add(h)
-                _clear_stalled_label(c, h, str(t.get('label') or ''))
-                with connect() as conn:
-                    conn.execute('DELETE FROM smart_queue_stalled WHERE profile_id=? AND torrent_hash=?', (profile_id, h))
-                continue
-            # Note: Smart Queue stops with the same low-level d.stop command used by the manual Stop action.
-            # This avoids extra pre-check RPCs and keeps large queues fast even with many candidates.
-            c.call('d.stop', h)
-            if h in stalled_hashes:
-                if _ensure_stalled_label(c, h, _read_label(c, h, str(t.get('label') or ''))):
-                    stalled_labeled.append(h)
-                else:
-                    label_failed.append(h)
-            elif not _mark_auto_stopped(c, profile_id, t):
-                label_failed.append(h)
-            stopped_by_queue.append(h)
-        except Exception as exc:
-            # Note: Stop failures are stored in history instead of being swallowed, so queue drift is visible.
-            stop_failed.append({'hash': h, 'error': str(exc)})
-
-    active_after_stop = max(0, len(downloading) - len(stopped_by_queue))
-    # Note: Starts are planned only after confirmed stops, so failed stops cannot push the queue above the cap.
-    available_slots = max(0, max_active - active_after_stop)
-    to_start = candidates[:available_slots]
-    # Note: Items outside the current start batch are explicitly marked as pending Smart Queue items.
-    to_label_waiting = candidates[available_slots:]
-
-    for t in to_label_waiting:
-        h = str(t.get('hash') or '')
-        if not h or h in stop_hashes:
-            continue
-        try:
-            if not _mark_auto_stopped(c, profile_id, t):
-                label_failed.append(h)
-        except Exception:
-            label_failed.append(h)
-
-    # Note: Start the whole candidate batch in one round. Remove the label after an accepted RPC,
-    # because rTorrent may keep some items in its own queue with active=0 despite a valid d.start/d.resume.
-    start_summary = _start_and_verify_downloads(c, profile_id, to_start)
-    active_verified = start_summary['active_verified']
-    start_no_effect = start_summary['start_no_effect']
-    start_pending_confirmation = start_summary.get('start_pending_confirmation', [])
-    start_failed = start_summary['start_failed']
-    start_requested = start_summary['start_requested']
-    start_results = start_summary['start_results']
-    _record_start_grace(profile_id, start_requested)
-    for h in start_requested:
-        _restore_auto_label(c, profile_id, h, None)
-        try:
-            # Note: Once Smart Queue starts a post-check torrent, its temporary download-after-check label is no longer needed.
-            rtorrent.clear_post_check_download_label(c, h, None)
-        except Exception:
-            label_failed.append(h)
-    # Note: History shows accepted Smart Queue starts; active_verified shows items already visible as started in rTorrent.
-    started_by_queue = list(start_requested)
-    keep_labels = (
-        set(stopped_by_queue)
-        | {str(t.get('hash') or '') for t in to_label_waiting}
-        | {str(t.get('hash') or '') for t in stopped if _has_smart_queue_label(str(t.get('label') or '')) and str(t.get('hash') or '') not in set(started_by_queue)}
-    )
-    restored = _cleanup_auto_labels(c, profile_id, torrents, keep_labels, manage_stopped)
-    stalled_stopped_hashes = [h for h in stopped_by_queue if h in stalled_hashes]
-    # Note: Smart Queue history now stores a compact decision summary while keeping enough hashes to audit Stalled actions.
-    details = {
-        'decision': _decision_text(len(stopped_by_queue), len(started_by_queue), len(stalled), len(stalled_stopped_hashes), protected_stalled),
-        'enabled': bool(settings.get('enabled')),
-        'checked': len(torrents),
-        'max_active_downloads': max_active,
-        'prefer_partial_progress': prefer_partial_progress,
-        'active_before': len(downloading),
-        'active_after_stop': active_after_stop,
-        'active_after_expected': active_after_stop + len(started_by_queue),
-        'over_limit': over_limit,
-        'stoppable_over_limit': capped_over_limit,
-        'hard_limit_stops_planned': len(hard_limit_stop_hashes),
-        'stopped': stopped_by_queue,
-        'started': started_by_queue,
-        'start_requested': start_requested,
-        'active_verified_count': len(active_verified),
-        'pending_confirmation_count': len(start_pending_confirmation),
-        'start_failed_count': len(start_failed),
-        'stop_failed_count': len(stop_failed),
-        'label_failed_count': len(label_failed),
-        'waiting_labeled': len(to_label_waiting),
-        'stalled_detected': len(stalled),
-        'stalled_hashes': _hash_sample(stalled_hashes),
-        'stalled_stopped': len(stalled_stopped_hashes),
-        'stalled_stopped_hashes': _hash_sample(stalled_stopped_hashes),
-        'stalled_labeled': stalled_labeled,
-        'protected_stalled': protected_stalled,
-        'snapshot_activity_protected': len(snapshot_activity_protected),
-        'snapshot_activity_protected_hashes': _hash_sample(snapshot_activity_protected),
-        'stalled_replacement_allowed': stalled_replacement_allowed,
-        'excluded': len(user_excluded),
-        'excluded_stalled': len(stalled_label_hashes),
-        'manual_labeled_running': len(manual_labeled_running),
-        'labels_restored_count': len(restored),
-        'start_source_skipped': len(source_skipped),
-        'ignore_seed_peer': ignore_seed_peer,
-        'ignore_speed': ignore_speed,
-        'ignored_seed_peer_count': ignored_seed_peer_count if ignore_seed_peer else 0,
-        'ignored_speed_count': ignored_speed_count if ignore_speed else 0,
-        'stalled_seconds': stalled_seconds,
-        'stop_batch_size': stop_batch_size,
-        'enforce_active_limit_immediately': enforce_active_limit_immediately,
-        'start_grace_seconds': start_grace_seconds,
-        'start_grace_protected': len(start_grace_hashes),
-        'replacement_capacity': replacement_capacity,
-        'rtorrent_cap_updated': bool(rtorrent_cap.get('updated')),
-        'rtorrent_cap': rtorrent_cap,
-        'stop_failed': stop_failed,
-        'start_failed': start_failed,
-        'labels_failed': label_failed,
-    }
-    _diagnostics_write(
-        'smart_queue.force_check' if force else 'smart_queue.auto_check',
-        {
-            'profile_id': profile_id,
-            'force': bool(force),
-            'checked': len(torrents),
-            'active_before': len(downloading),
-            'active_after_stop': active_after_stop,
-            'active_after_expected': active_after_stop + len(started_by_queue),
-            'max_active_downloads': max_active,
-            'over_limit': over_limit,
-            'stoppable_over_limit': capped_over_limit,
-            'hard_limit_stops_planned': len(hard_limit_stop_hashes),
-            'stopped': len(stopped_by_queue),
-            'stalled': len(stalled),
-            'protected_stalled': protected_stalled,
-            'snapshot_activity_protected': len(snapshot_activity_protected),
-            'stalled_stopped': len(stalled_stopped_hashes),
-            'stalled_stopped_hashes': _hash_sample(stalled_stopped_hashes, 20),
-            'stop_eligible': len(stop_eligible),
-            'candidates': len(candidates),
-            'available_slots': available_slots,
-            'requested': len(start_requested),
-            'verified': len(active_verified),
-            'pending': len(start_pending_confirmation),
-            'pending_reasons': _pending_reason_counts(start_pending_confirmation),
-            'start_failed': len(start_failed),
-            'no_effect': len(start_no_effect),
-            'waiting_labeled': len(to_label_waiting),
-            'start_source_skipped': len(source_skipped),
-            'labels_failed': len(label_failed),
-            'stop_failed': len(stop_failed),
-        },
-        {
-            'settings': {
-                'min_speed_bytes': min_speed,
-                'min_seeds': min_seeds,
-                'min_peers': min_peers,
-                'ignore_seed_peer': ignore_seed_peer,
-                'ignore_speed': ignore_speed,
-                'stalled_seconds': stalled_seconds,
-                'stop_batch_size': stop_batch_size,
-                'enforce_active_limit_immediately': enforce_active_limit_immediately,
-                'start_grace_seconds': start_grace_seconds,
-                'protect_active_below_cap': protect_active_below_cap,
-                'auto_stop_idle': bool(int(settings.get('auto_stop_idle') or 0)),
-                'prefer_partial_progress': prefer_partial_progress,
-            },
-            'rtorrent_cap': rtorrent_cap,
-            'hard_limit_to_stop': _diagnostics_torrents([t for t in to_stop if str(t.get('hash') or '') in hard_limit_stop_hashes]),
-            'to_stop': _diagnostics_torrents(to_stop),
-            'snapshot_activity_protected': _diagnostics_sample(snapshot_activity_protected),
-            'stalled': _diagnostics_torrents(stalled),
-            'stop_eligible': _diagnostics_torrents(stop_eligible),
-            'to_start': _diagnostics_torrents(to_start),
-            'to_label_waiting': _diagnostics_torrents(to_label_waiting),
-            'source_skipped': _diagnostics_torrents(source_skipped),
-            'pending_confirmation': _diagnostics_sample(start_pending_confirmation),
-            'start_failed': _diagnostics_sample(start_failed),
-            'stop_failed': _diagnostics_sample(stop_failed),
-            'start_results': _diagnostics_sample(start_results),
-            'manual_labeled_running': _diagnostics_sample(manual_labeled_running),
-            'labels_failed': _diagnostics_sample(label_failed),
-        },
-    )
-    add_history(profile_id, 'force_check' if force else 'auto_check', stopped_by_queue, started_by_queue, len(torrents), {**details, 'stopped': stopped_by_queue, 'started': started_by_queue}, user_id)
-    mark_run(profile_id, user_id)
-    settings = get_settings(profile_id, user_id)
-    remaining = cooldown_remaining(settings)
-    return {'ok': True, 'enabled': bool(settings.get('enabled')), 'paused': stopped_by_queue, 'resumed': started_by_queue, 'stopped': stopped_by_queue, 'started': started_by_queue, 'start_requested': start_requested, 'start_batch_size': start_summary['start_batch_size'], 'start_verify_attempts': start_summary['start_verify_attempts'], 'start_verify_delay_seconds': start_summary['start_verify_delay_seconds'], 'waiting_labeled': len(to_label_waiting), 'stalled_labeled': stalled_labeled, 'excluded_stalled': len(stalled_label_hashes), 'manual_labeled_running': len(manual_labeled_running), 'labels_restored': restored, 'labels_failed': label_failed, 'stop_failed': stop_failed, 'start_failed': start_failed, 'start_no_effect': start_no_effect, 'start_pending_confirmation': start_pending_confirmation, 'active_verified': active_verified, 'active_before': len(downloading), 'active_after_stop': active_after_stop, 'over_limit': over_limit, 'stoppable_over_limit': capped_over_limit, 'hard_limit_stops_planned': len(hard_limit_stop_hashes), 'stop_eligible': len(stop_eligible), 'start_source_skipped': len(source_skipped), 'ignore_seed_peer': ignore_seed_peer, 'ignore_speed': ignore_speed, 'ignored_seed_peer_count': ignored_seed_peer_count if ignore_seed_peer else 0, 'ignored_speed_count': ignored_speed_count if ignore_speed else 0, 'stalled_seconds': stalled_seconds, 'stalled_timer_key': timer_key, 'stop_batch_size': stop_batch_size, 'enforce_active_limit_immediately': enforce_active_limit_immediately, 'start_grace_seconds': start_grace_seconds, 'protect_active_below_cap': protect_active_below_cap, 'prefer_partial_progress': prefer_partial_progress, 'auto_stop_idle': bool(int(settings.get('auto_stop_idle') or 0)), 'stalled_replacement_allowed': stalled_replacement_allowed, 'start_grace_protected': len(start_grace_hashes), 'replacement_capacity': replacement_capacity, 'protected_stalled': protected_stalled, 'healthy_active_protected': len(snapshot_activity_protected), 'snapshot_activity_protected': snapshot_activity_protected, 'rtorrent_cap': rtorrent_cap, 'checked': len(torrents), 'excluded': len(user_excluded), 'settings': settings, 'cooldown_remaining_seconds': remaining, 'surge_refill_remaining_seconds': surge_refill_remaining(settings)}
+    outcome = _execute(profile, plan)
+    _store_timers(profile_id, settings, plan, set(outcome['stopped']))
+    _store_outcome(profile_id, settings, torrents, plan, context['holds'], outcome)
+    if not outcome['error'] or outcome['stopped'] or outcome['started']:
+        _mark_mode_run(profile_id, mode)
+        if mode != MODE_FULL:
+            _mark_mode_run(profile_id, MODE_REFILL)
+    details = {**_summary(settings, torrents, plan, outcome), 'enabled': enabled}
+    changed = bool(outcome['stopped'] or outcome['started'] or outcome['stop_failed'] or outcome['start_failed'] or outcome['error'])
+    # A refill runs every few minutes; an empty one is not worth a history row.
+    if changed or mode != MODE_REFILL:
+        event = 'manual_check' if force else {MODE_FULL: 'auto_check', MODE_REFILL: 'cooldown_refill', MODE_SURGE: 'surge_refill'}[mode]
+        add_history(profile_id, event, outcome['stopped'], outcome['started'], len(torrents), details, user_id)
+    _diagnostics_write(f'smart_queue.{mode}', {'profile_id': profile_id, 'force': force, **details}, {
+        'settings': settings,
+        **{key: [{k: t.get(k) for k in ('hash', 'name', 'status', 'progress', 'label', 'seeds', 'peers', 'down_rate')} for t in plan[key]]
+           for key in ('overflow', 'replaced', 'start', 'retry', 'waiting', 'held', 'stalled')},
+    })
+    settings = get_settings(profile_id)
+    return {**details, 'ok': not outcome['error'], 'settings': settings, **_timing(settings), 'history_total': count_history(profile_id)}

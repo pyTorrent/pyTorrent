@@ -1,12 +1,14 @@
 from __future__ import annotations
+import logging
 import threading
-from time import monotonic
 from ..db import connect
 from . import operation_logs, rtorrent
 
+LOGGER = logging.getLogger(__name__)
+
 _started = False
 _start_lock = threading.Lock()
-_applied_profiles: set[int] = set()
+_applied_processes: dict[int, tuple[str, int]] = {}
 _last_status: dict[int, str] = {}
 
 
@@ -19,7 +21,7 @@ def _profiles() -> list[dict]:
 def _log_status(profile: dict, status: str, message: str, *, error: str = "", result: dict | None = None) -> None:
     """Write meaningful startup config state changes as system operations."""
     profile_id = int(profile.get("id") or 0)
-    if status in {"waiting", "skipped"} and _last_status.get(profile_id) == status:
+    if status in {"waiting", "failed"} and _last_status.get(profile_id) == status:
         return
     _last_status[profile_id] = status
     operation_logs.record(
@@ -47,78 +49,56 @@ def _has_startup_overrides(profile_id: int) -> bool:
         ).fetchone()
     return bool(row)
 
-def _rtorrent_ready(profile: dict) -> tuple[bool, str]:
-    """Check rTorrent before applying saved runtime overrides."""
-    try:
-        rtorrent.client_for(profile).call("system.client_version")
-        return True, ""
-    except Exception as exc:
-        return False, str(exc)
-
 
 def _apply_profile(socketio, profile: dict) -> None:
-    """Apply saved config only when this profile has startup overrides enabled."""
+    """Apply the saved settings once for every start of rTorrent."""
     profile_id = int(profile.get("id") or 0)
-    if not profile_id or profile_id in _applied_profiles:
+    if not profile_id or not _has_startup_overrides(profile_id):
+        _applied_processes.pop(profile_id, None)
         return
-    if not _has_startup_overrides(profile_id):
-        _applied_profiles.add(profile_id)
-        _last_status.pop(profile_id, None)
+    try:
+        # A new process id means that rTorrent was restarted and lost everything set at runtime.
+        process = (str(profile.get("scgi_url") or ""), int(rtorrent.client_for(profile).call("system.pid")))
+        if _applied_processes.get(profile_id) == process:
+            return
+        result = rtorrent.apply_startup_overrides(profile)
+    except rtorrent.RtorrentUnavailableError as exc:
+        _log_status(profile, "waiting", f"rTorrent config apply is waiting for connection: {exc}", error=str(exc))
         return
-    ok, error = _rtorrent_ready(profile)
-    if not ok:
-        _log_status(profile, "waiting", f"rTorrent config apply is waiting for connection: {error}", error=error)
-        return
-    result = rtorrent.apply_startup_overrides(profile)
+    _applied_processes[profile_id] = process
     if result.get("skipped"):
-        # The startup apply job may find nothing to write after an earlier guard or a concurrent settings change.
-        # Treat this as complete without creating an operation log entry; only actionable startup states are logged.
-        _applied_profiles.add(profile_id)
-        _last_status.pop(profile_id, None)
         return
-    _applied_profiles.add(profile_id)
-    _log_status(profile, "applied", "Saved rTorrent startup config overrides applied", result=result)
-    socketio.emit("rtorrent_config_applied", {"profile_id": profile_id, "result": result}, to=f"profile:{int(profile_id)}")
+    errors = result.get("errors") or []
+    message = "Saved rTorrent startup settings applied"
+    if errors:
+        message = "rTorrent rejected some saved startup settings: " + ", ".join(str(item.get("key")) for item in errors)
+    _log_status(profile, "applied", message, error=str(errors[0].get("error")) if errors else "", result=result)
+    socketio.emit("rtorrent_config_applied", {"profile_id": profile_id, "result": result}, to=f"profile:{profile_id}")
 
 
-def schedule_startup_config_apply(socketio, delay_seconds: int = 60, retry_seconds: int = 30, max_wait_seconds: int = 3600) -> None:
-    """Apply saved rTorrent UI overrides after the configured startup delay without requiring a browser."""
+def schedule_startup_config_apply(socketio, delay_seconds: int = 15, retry_seconds: int = 30) -> None:
+    """Keep the saved settings applied, also after a later restart of rTorrent. No browser is needed."""
     global _started
     with _start_lock:
         if _started:
             return
         _started = True
 
+    def apply(profile: dict) -> None:
+        try:
+            _apply_profile(socketio, profile)
+        except Exception as exc:
+            LOGGER.exception("Saved rTorrent settings of profile %s could not be applied", profile.get("id"))
+            _log_status(profile, "failed", f"Saved rTorrent settings could not be applied: {exc}", error=str(exc))
+
     def runner() -> None:
         socketio.sleep(max(0, int(delay_seconds)))
-        started_at = monotonic()
         while True:
-            failed_profile_id = 0
             try:
-                profiles = _profiles()
-                for profile in profiles:
-                    failed_profile_id = int(profile.get("id") or 0)
-                    # Note: Startup config applies per profile after connectivity is detected; it does not depend on the active UI profile.
-                    _apply_profile(socketio, profile)
-                pending = [int(profile.get("id") or 0) for profile in profiles if int(profile.get("id") or 0) not in _applied_profiles]
-                if not pending or monotonic() - started_at >= max(0, int(max_wait_seconds)):
-                    for profile in profiles:
-                        profile_id = int(profile.get("id") or 0)
-                        if profile_id in pending:
-                            _log_status(profile, "timeout", "rTorrent config startup apply stopped waiting for connection", error="startup wait timeout")
-                    return
-            except Exception as exc:
-                operation_logs.record(
-                    failed_profile_id or None,
-                    "rtorrent_config_startup",
-                    f"rTorrent startup config scheduler failed: {exc}",
-                    severity="warning",
-                    source="system",
-                    action="rtorrent_config",
-                    details={"error": str(exc)},
-                    actor_type="system",
-                )
-                socketio.emit("rtorrent_config_applied", {"ok": False, "profile_id": int(failed_profile_id or 0), "error": str(exc)}, to=f"profile:{int(failed_profile_id)}" if failed_profile_id else None)
+                for profile in _profiles():
+                    apply(profile)
+            except Exception:
+                LOGGER.exception("Saved rTorrent settings could not be read")
             socketio.sleep(max(5, int(retry_seconds)))
 
     socketio.start_background_task(runner)

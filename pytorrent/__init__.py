@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import gzip
 from pathlib import Path
 import sqlite3
+from xmlrpc.client import Fault
+
 from flask import Flask, jsonify, render_template, request, url_for
 from flask_socketio import SocketIO
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -16,12 +19,16 @@ from .config import (
     PROXY_FIX_X_PREFIX,
     SOCKETIO_CORS_ALLOWED_ORIGINS,
     STATIC_CACHE_MAX_AGE,
-    STATIC_CACHE_IMMUTABLE
+    STATIC_CACHE_IMMUTABLE,
+    MAX_UPLOAD_MB,
+    FRAME_ANCESTORS,
 )
 from .db import init_db
 from .services.frontend_assets import asset_path, bootstrap_css_path, initialize_static_hash, static_hash, validate_offline_assets
 
 socketio = SocketIO(cors_allowed_origins=SOCKETIO_CORS_ALLOWED_ORIGINS, ping_timeout=30, async_mode="threading")
+
+COMPRESS_JSON_FROM_BYTES = 64 * 1024
 
 
 def _wants_json_response() -> bool:
@@ -55,6 +62,25 @@ def register_error_pages(app: Flask) -> None:
             message=message,
             icon="fa-lock",
         ), 403
+
+    from .services import rtorrent
+
+    @app.errorhandler(rtorrent.RtorrentUnavailableError)
+    def rtorrent_unavailable(error):
+        message = rtorrent.rtorrent_error_message(error)
+        if _wants_json_response():
+            return jsonify({"ok": False, "error": message, "code": "rtorrent_unavailable"}), 503
+        return render_template("error.html", code=503, title="rTorrent unavailable", message=message, icon="fa-plug-circle-xmark"), 503
+
+    @app.errorhandler(Fault)
+    @app.errorhandler(rtorrent.MissingTorrentError)
+    def rtorrent_rejected(error):
+        missing = rtorrent.is_missing_torrent_error(error)
+        message = "The torrent is no longer loaded in rTorrent" if missing else f"rTorrent rejected the request: {getattr(error, 'faultString', error)}"
+        status = 404 if missing else 502
+        if _wants_json_response():
+            return jsonify({"ok": False, "error": message}), status
+        return render_template("error.html", code=status, title="rTorrent", message=message, icon="fa-triangle-exclamation"), status
 
     @app.errorhandler(ValueError)
     def bad_request_value(error):
@@ -114,6 +140,21 @@ def register_error_pages(app: Flask) -> None:
             icon="fa-database",
         ), 503
 
+    @app.errorhandler(400)
+    @app.errorhandler(405)
+    @app.errorhandler(415)
+    def request_refused(error):
+        if _wants_json_response():
+            return jsonify({"ok": False, "error": str(error.description)}), error.code
+        return error
+
+    @app.errorhandler(413)
+    def upload_too_large(error):
+        message = f"The upload is larger than {MAX_UPLOAD_MB} MB. The limit is set by PYTORRENT_MAX_UPLOAD_MB."
+        if _wants_json_response():
+            return jsonify({"ok": False, "error": message}), 413
+        return render_template("error.html", code=413, title="Upload too large", message=message, icon="fa-triangle-exclamation"), 413
+
     @app.errorhandler(500)
     def server_error(error):
         if _wants_json_response():
@@ -147,6 +188,7 @@ def create_app() -> Flask:
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
         SESSION_COOKIE_SECURE=SESSION_COOKIE_SECURE,
+        MAX_CONTENT_LENGTH=MAX_UPLOAD_MB * 1024 * 1024,
     )
 
     @app.context_processor
@@ -179,6 +221,19 @@ def create_app() -> Flask:
         }
 
     @app.after_request
+    def compress_large_json(response):
+        """Compress long lists: 30 000 torrents are 22 MB as text and 2 MB compressed, which takes about 30 ms."""
+        if (
+            response.mimetype == "application/json" and response.status_code == 200 and not response.is_streamed
+            and "Content-Encoding" not in response.headers and (response.content_length or 0) >= COMPRESS_JSON_FROM_BYTES
+        ):
+            response.vary.add("Accept-Encoding")
+            if request.accept_encodings["gzip"]:
+                response.set_data(gzip.compress(response.get_data(), 3))
+                response.headers["Content-Encoding"] = "gzip"
+        return response
+
+    @app.after_request
     def cache_headers(response):
         static_file = request.path.startswith("/static/")
         tracker_icon = request.path.startswith("/static/tracker_favicons/")
@@ -198,18 +253,36 @@ def create_app() -> Flask:
         else:
             response.headers["Cache-Control"] = "private, no-store"
 
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        # Same-origin keeps the Referer that the API uses as a fallback when a browser sends no Origin.
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        if request.path.startswith("/static/tracker_favicons/"):
+            # These files come from foreign sites; an SVG among them could carry a script.
+            response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+        elif FRAME_ANCESTORS != "*":
+            response.headers.setdefault("Content-Security-Policy", f"frame-ancestors {FRAME_ANCESTORS}")
         return response
 
     from .routes.main import bp as main_bp
     from .routes.api import bp as api_bp
     app.register_blueprint(main_bp)
     app.register_blueprint(api_bp)
+    from .routes.qbittorrent import bp as qbittorrent_bp
+    app.register_blueprint(qbittorrent_bp)
     register_error_pages(app)
     init_db()
     from .services.speed_peaks import load_cache
     load_cache()
     from .services.auth import install_guards
     install_guards(app)
+
+    @app.before_request
+    def require_json_object():
+        if request.path.startswith("/api/") and request.is_json:
+            data = request.get_json(silent=True)
+            if data is not None and not isinstance(data, dict):
+                return jsonify({"ok": False, "error": "The request body must be a JSON object"}), 400
+        return None
 
     socketio.init_app(app)
     from .services.workers import set_socketio, start_watchdog
@@ -224,6 +297,8 @@ def create_app() -> Flask:
     register_connection_diagnostics_handlers(socketio)
     from .services.startup_config import schedule_startup_config_apply
     schedule_startup_config_apply(socketio)
+    from .services import rtorrent_activity
+    rtorrent_activity.start(socketio)
     from .services.background_automations import start_scheduler as start_background_automation_scheduler
     start_background_automation_scheduler(socketio)
     from .services.rss import start_scheduler as start_rss_scheduler
@@ -232,6 +307,8 @@ def create_app() -> Flask:
     from .services.backup import start_scheduler as start_backup_scheduler
     start_rss_scheduler(socketio)
     start_ratio_scheduler(socketio)
+    from .services.qbittorrent import start_scheduler as start_share_limit_scheduler
+    start_share_limit_scheduler(socketio)
     start_download_planner_scheduler(socketio)
     start_backup_scheduler()
     from .services.background_cache_warmup import start_scheduler as start_cache_warmup_scheduler

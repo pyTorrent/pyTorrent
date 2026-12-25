@@ -1,13 +1,21 @@
 from __future__ import annotations
-from functools import wraps
 from typing import Any
+import hashlib
+import hmac
 import ipaddress
-import secrets, re
+import logging
+import re
+import secrets
+import threading
+import time
 from urllib.parse import urlparse
 from flask import abort, g, has_request_context, jsonify, redirect, request, session, url_for
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from ..config import (
+    ADMIN_PASSWORD,
+    AUTH_PROXY_TRUSTED_IPS,
+    DB_PATH,
     AUTH_ENABLE,
     AUTH_PROVIDER,
     AUTH_PROXY_AUTO_CREATE,
@@ -27,6 +35,8 @@ from .deletion import purge_user
 from .auth_providers import PROVIDERS, extract_identity
 from .auth_providers.accounts import resolve_account
 
+LOGGER = logging.getLogger(__name__)
+
 PUBLIC_ENDPOINTS = {"main.login", "main.logout", "api.auth_login", "api.auth_me", "static"}
 RTORRENT_WRITE_PREFIXES = (
     "/api/torrents/",
@@ -41,6 +51,7 @@ RTORRENT_WRITE_PREFIXES = (
     "/api/operation-logs",
     "/api/jobs",
     "/api/cleanup",
+    "/api/alerts",
 )
 RTORRENT_CONFIG_PREFIXES = ("/api/rtorrent-config",)
 PROFILE_READ_PREFIXES = (
@@ -49,6 +60,7 @@ PROFILE_READ_PREFIXES = (
     "/api/system/status",
     "/api/app/status",
     "/api/connection/diagnostics",
+    "/api/connection/activity",
     "/api/port-check",
     "/api/path",
     "/api/labels",
@@ -61,6 +73,7 @@ PROFILE_READ_PREFIXES = (
     "/api/download-planner",
     "/api/poller/settings",
     "/api/operation-logs",
+    "/api/alerts",
 )
 
 
@@ -132,6 +145,79 @@ def password_hash(password: str) -> str:
     return generate_password_hash(password or "")
 
 
+def _session_stamp(stored_hash: str | None) -> str:
+    """Fingerprint of the current password; sessions made with an older password do not match it."""
+    return hashlib.sha256(f"session:{stored_hash or ''}".encode("utf-8")).hexdigest()[:24]
+
+
+def _session_user_id() -> int:
+    """Return the user of a local login session that is still valid."""
+    try:
+        user_id = int(session.get("user_id") or 0)
+    except (TypeError, ValueError):
+        return 0
+    if not user_id:
+        return 0
+    checked = getattr(g, "session_checked", None)
+    if checked is None or checked[0] != user_id:
+        with connect() as conn:
+            row = conn.execute("SELECT password_hash,is_active FROM users WHERE id=?", (user_id,)).fetchone()
+        valid = bool(row and int(row.get("is_active") or 0) and hmac.compare_digest(str(session.get("stamp") or ""), _session_stamp(row.get("password_hash"))))
+        checked = g.session_checked = (user_id, valid)
+    return user_id if checked[1] else 0
+
+
+class LoginThrottled(PermissionError):
+    """Too many failed logins; try again later."""
+
+
+class _LoginThrottle:
+    """Slow down password guessing without letting anybody lock an account for long."""
+
+    FREE_ATTEMPTS = 5
+    MAX_DELAY = 300.0
+    FORGET_AFTER = 1800.0
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._failures: dict[str, tuple[int, float]] = {}
+
+    @staticmethod
+    def _keys(address: str, username: str) -> list[tuple[str, int]]:
+        # Many users can share one address, so an address alone gets more attempts.
+        return [(f"user:{address}:{username.lower()[:80]}", 1), (f"address:{address}", 4)]
+
+    def wait_seconds(self, address: str, username: str) -> int:
+        now = time.monotonic()
+        wait = 0.0
+        with self._lock:
+            for key, factor in self._keys(address, username):
+                count, last = self._failures.get(key, (0, 0.0))
+                over = count - self.FREE_ATTEMPTS * factor
+                if over >= 0:
+                    wait = max(wait, last + min(self.MAX_DELAY, 5.0 * 2 ** min(over, 10)) - now)
+        return max(0, int(wait + 0.999))
+
+    def failed(self, address: str, username: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if len(self._failures) > 2000:
+                self._failures = {key: item for key, item in self._failures.items() if now - item[1] < self.FORGET_AFTER}
+            for key, _factor in self._keys(address, username):
+                count, last = self._failures.get(key, (0, now))
+                self._failures[key] = ((count if now - last < self.FORGET_AFTER else 0) + 1, now)
+
+    def succeeded(self, address: str, username: str) -> None:
+        with self._lock:
+            for key, _factor in self._keys(address, username):
+                self._failures.pop(key, None)
+
+
+login_throttle = _LoginThrottle()
+# Checked for unknown users too, so the answer time does not tell which accounts exist.
+_UNKNOWN_USER_HASH = generate_password_hash(secrets.token_urlsafe(16))
+
+
 def _bypass_address_matches(remote_addr: str) -> bool:
     """Match a trusted client IP/CIDR without consulting client-controlled HTTP host data."""
     # Note: request.remote_addr is proxy-adjusted only when ProxyFix is explicitly configured; new PYTORRENT_AUTH_BYPASS_IPS values accept IP/CIDR only.
@@ -201,10 +287,7 @@ def current_user_id() -> int:
         return int(external_user_id)
     if uses_external_provider():
         return 0
-    try:
-        return int(session.get("user_id") or 0)
-    except Exception:
-        return 0
+    return _session_user_id()
 
 
 def current_user() -> dict[str, Any] | None:
@@ -297,15 +380,27 @@ def _request_origin() -> str:
 
 
 def same_origin_request() -> bool:
-    """Return False only when an unsafe API request clearly comes from an untrusted origin."""
+    """Return False only when an unsafe API request clearly comes from an untrusted origin.
+
+    A browser always says where a cross-site POST comes from, so requests without
+    any of these headers are scripts and API clients. A page cannot set
+    X-Forwarded-Host on a cross-site request, which makes it safe to compare here
+    even when pyTorrent does not trust the proxy headers otherwise.
+    """
+    if request.headers.get("Sec-Fetch-Site") == "same-origin":
+        return True
     origin = request.headers.get("Origin") or request.headers.get("Referer")
     if not origin:
-        return True
+        return request.headers.get("Sec-Fetch-Site") not in {"cross-site", "same-site"}
     try:
         source_origin = _origin_key(origin)
         if not source_origin:
             return False
         if source_origin == _request_origin():
+            return True
+        # Behind a TLS proxy the scheme seen here is http, although the page was loaded over https.
+        hosts = {request.host.lower()} | {item.strip().lower() for item in (request.headers.get("X-Forwarded-Host") or "").split(",") if item.strip()}
+        if source_origin.split("://", 1)[1] in hosts:
             return True
         return source_origin in set(API_ALLOWED_ORIGINS)
     except Exception:
@@ -334,14 +429,16 @@ def require_admin() -> None:
         raise PermissionError("Administrator permission is required")
 
 
-def require_profile_read(profile_id: int | None) -> None:
-    if enabled() and not can_access_profile(profile_id):
-        raise PermissionError("Profile access denied")
-
-
 def require_profile_write(profile_id: int | None) -> None:
     if enabled() and not can_write_profile(profile_id):
         raise PermissionError("Read-only profile access")
+
+
+def public_profile(profile: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Return a profile for the browser. The SCGI address gives full control over rTorrent, so only admins see it."""
+    if not profile or is_admin():
+        return profile
+    return {**profile, "scgi_url": ""}
 
 
 def capabilities(profile_id: int | None = None, user_id: int | None = None) -> dict[str, bool]:
@@ -370,18 +467,35 @@ def capabilities(profile_id: int | None = None, user_id: int | None = None) -> d
     }
 
 
+def check_password(username: str, password: str) -> dict[str, Any] | None:
+    """Return the local user of a correct login. Failed logins are counted and slowed down."""
+    if uses_external_provider():
+        return None
+    name, address = str(username or "").strip(), str(request.remote_addr or "")
+    wait = login_throttle.wait_seconds(address, name)
+    if wait:
+        raise LoginThrottled(f"Too many failed logins. Try again in {wait} s.")
+    with connect() as conn:
+        user = conn.execute("SELECT * FROM users WHERE username=?", (name,)).fetchone()
+    stored = str((user or {}).get("password_hash") or "")
+    matches = check_password_hash(stored or _UNKNOWN_USER_HASH, password or "")
+    if not user or not stored or not matches or not int(user.get("is_active") or 0):
+        login_throttle.failed(address, name)
+        LOGGER.warning("Failed login for %r from %s", name[:80], address)
+        return None
+    login_throttle.succeeded(address, name)
+    return user
+
+
 def login_user(username: str, password: str) -> dict[str, Any] | None:
     if not enabled():
         return {"id": default_user_id(), "username": "default", "role": "admin", "is_active": 1}
-    if uses_external_provider():
-        return None
-    with connect() as conn:
-        user = conn.execute("SELECT * FROM users WHERE username=?", (username.strip(),)).fetchone()
-    if not user or not int(user.get("is_active") or 0):
-        return None
-    if not user.get("password_hash") or not check_password_hash(user.get("password_hash"), password or ""):
+    user = check_password(username, password)
+    if not user:
         return None
     session.clear()
+    session["stamp"] = _session_stamp(user["password_hash"])
+    g.session_checked = None
     session["user_id"] = int(user["id"])
     session["username"] = user["username"]
     session["role"] = user.get("role") or "user"
@@ -390,7 +504,28 @@ def login_user(username: str, password: str) -> dict[str, Any] | None:
 
 
 
+def _header_sender_trusted() -> bool:
+    """Return True when the login headers were sent by the configured reverse proxy."""
+    if not AUTH_PROXY_TRUSTED_IPS:
+        return True
+    # ProxyFix replaces REMOTE_ADDR with the browser address, but here the direct peer matters.
+    original = request.environ.get("werkzeug.proxy_fix.orig") or {}
+    try:
+        peer = ipaddress.ip_address(str(original.get("REMOTE_ADDR") or request.environ.get("REMOTE_ADDR") or ""))
+    except ValueError:
+        return False
+    for entry in AUTH_PROXY_TRUSTED_IPS:
+        try:
+            if peer in ipaddress.ip_network(entry, strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def _external_identity_from_headers():
+    if not _header_sender_trusted():
+        return None
     return extract_identity(provider(), request.headers, AUTH_PROXY_USER_HEADER)
 
 
@@ -413,9 +548,10 @@ def authenticate_external_user() -> dict[str, Any] | None:
     if not user or not int(user.get("is_active") or 0):
         return None
     g.external_user_id = int(user["id"])
-    session["user_id"] = int(user["id"])
-    session["username"] = user.get("username")
-    session["role"] = user.get("role") or "user"
+    known = {"user_id": int(user["id"]), "username": user.get("username"), "role": user.get("role") or "user"}
+    if any(session.get(key) != value for key, value in known.items()):
+        # This runs for every request; without a change there is no need for a new cookie in every answer.
+        session.update(known)
     return _public_user(user)
 
 
@@ -438,6 +574,15 @@ def logout_user() -> None:
     session.clear()
 
 
+def _announce_admin_password(password: str) -> None:
+    """Leave the generated password where only the owner of the installation can read it."""
+    target = DB_PATH.parent / "initial_admin_password.txt"
+    target.touch(mode=0o600)
+    target.chmod(0o600)
+    target.write_text(f"user: admin\npassword: {password}\n", encoding="utf-8")
+    LOGGER.warning("Created the account 'admin'. Its password is in %s. Change it after the first login and delete the file.", target)
+
+
 def ensure_admin_user() -> None:
     if not enabled():
         return
@@ -445,10 +590,13 @@ def ensure_admin_user() -> None:
     with connect() as conn:
         row = conn.execute("SELECT id FROM users WHERE username='admin'").fetchone()
         if not row:
+            password = ADMIN_PASSWORD or secrets.token_urlsafe(12)
             conn.execute(
                 "INSERT INTO users(username,password_hash,role,is_active,created_at,updated_at) VALUES(?,?,?,?,?,?)",
-                ("admin", password_hash("admin"), "admin", 1, now, now),
+                ("admin", password_hash(password), "admin", 1, now, now),
             )
+            if not ADMIN_PASSWORD and not uses_external_provider():
+                _announce_admin_password(password)
         else:
             conn.execute("UPDATE users SET role='admin', is_active=1, updated_at=? WHERE username='admin'", (now,))
 
@@ -517,7 +665,9 @@ def save_user(data: dict[str, Any], user_id: int | None = None) -> dict[str, Any
                 (username, str(data.get("email") or "").strip() or None, str(data.get("display_name") or "").strip() or None, role, is_active, now, user_id),
             )
         else:
-            initial_password_hash = password_hash(str(data.get("password") or username)) if password_editable else None
+            if password_editable and not data.get("password"):
+                raise ValueError("Password is required for a new user")
+            initial_password_hash = password_hash(str(data.get("password"))) if password_editable else None
             # Note: Externally authenticated users are passwordless in pyTorrent; credentials stay with the auth provider.
             cur = conn.execute(
                 "INSERT INTO users(username,password_hash,email,display_name,role,is_active,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
@@ -526,7 +676,11 @@ def save_user(data: dict[str, Any], user_id: int | None = None) -> dict[str, Any
             user_id = int(cur.lastrowid)
         if data.get("password") and password_editable:
             # Note: Password changes are intentionally disabled for external auth providers.
-            conn.execute("UPDATE users SET password_hash=?, updated_at=? WHERE id=?", (password_hash(str(data.get("password"))), now, user_id))
+            new_hash = password_hash(str(data.get("password")))
+            conn.execute("UPDATE users SET password_hash=?, updated_at=? WHERE id=?", (new_hash, now, user_id))
+            if has_request_context() and int(session.get("user_id") or 0) == int(user_id):
+                # Changing the password ends every other session of the account, but not this one.
+                session["stamp"] = _session_stamp(new_hash)
         if role != "admin":
             conn.execute("DELETE FROM user_profile_permissions WHERE user_id=?", (user_id,))
             for item in data.get("permissions") or []:
@@ -624,6 +778,11 @@ def list_api_tokens(user_id: int) -> list[dict[str, Any]]:
     return [_token_response(row) for row in rows]
 
 
+def _token_hash(token: str) -> str:
+    """Tokens are long random strings, so a plain digest is safe and a slow password hash per request is not needed."""
+    return "sha256:" + hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
 def create_api_token(user_id: int, name: str = "API token") -> dict[str, Any]:
     if not enabled():
         raise ValueError("API tokens are available only when authentication is enabled")
@@ -642,7 +801,7 @@ def create_api_token(user_id: int, name: str = "API token") -> dict[str, Any]:
             raise ValueError("User is inactive or does not exist")
         cur = conn.execute(
             "INSERT INTO api_tokens(user_id,name,token_hash,token_prefix,created_at,updated_at) VALUES(?,?,?,?,?,?)",
-            (uid, clean_name, password_hash(secret), prefix, now, now),
+            (uid, clean_name, _token_hash(secret), prefix, now, now),
         )
         row = conn.execute(
             "SELECT id,user_id,name,token_prefix,last_used_at,created_at,updated_at,revoked_at FROM api_tokens WHERE id=?",
@@ -683,20 +842,29 @@ def authenticate_api_token(token: str) -> dict[str, Any] | None:
     prefix = raw[:14]
     with connect() as conn:
         rows = conn.execute(
-            """SELECT t.id AS token_id,t.token_hash,t.user_id,u.username,u.role,u.is_active
+            """SELECT t.id AS token_id,t.token_hash,t.last_used_at,t.user_id,u.username,u.role,u.is_active
                FROM api_tokens t JOIN users u ON u.id=t.user_id
                WHERE t.revoked_at IS NULL AND t.token_prefix=?""",
             (prefix,),
         ).fetchall()
         matched = None
         for row in rows:
-            if check_password_hash(row.get("token_hash") or "", raw):
+            stored = str(row.get("token_hash") or "")
+            if stored.startswith("sha256:"):
+                valid = hmac.compare_digest(stored, _token_hash(raw))
+            else:
+                valid = check_password_hash(stored, raw)
+                if valid:
+                    conn.execute("UPDATE api_tokens SET token_hash=? WHERE id=?", (_token_hash(raw), int(row["token_id"])))
+            if valid:
                 matched = row
                 break
         if not matched or not int(matched.get("is_active") or 0):
             return None
-        conn.execute("UPDATE api_tokens SET last_used_at=?, updated_at=? WHERE id=?", (utcnow(), utcnow(), int(matched["token_id"])))
-    return {"id": int(matched["user_id"]), "username": matched.get("username"), "role": matched.get("role") or "user", "is_active": 1}
+        if str(matched.get("last_used_at") or "")[:16] != utcnow()[:16]:
+            # Once per minute is enough; a write for every request would block other writers.
+            conn.execute("UPDATE api_tokens SET last_used_at=?, updated_at=? WHERE id=?", (utcnow(), utcnow(), int(matched["token_id"])))
+    return {"id": int(matched["user_id"]), "token_id": int(matched["token_id"]), "username": matched.get("username"), "role": matched.get("role") or "user", "is_active": 1}
 
 
 def _request_api_token() -> str:
@@ -707,10 +875,24 @@ def _request_api_token() -> str:
     return (request.headers.get("X-API-Key") or "").strip()
 
 
+def _cross_origin_response():
+    return jsonify({"ok": False, "error": "Cross-origin API request blocked. Allow the address with PYTORRENT_API_ALLOWED_ORIGINS if it is yours."}), 403
+
+
 def install_guards(app) -> None:
+    if uses_external_provider() and not AUTH_PROXY_TRUSTED_IPS:
+        LOGGER.warning("PYTORRENT_AUTH_PROXY_TRUSTED_IPS is empty: anybody who can reach the pyTorrent port directly can log in by sending the user header.")
+
     @app.before_request
     def _auth_guard():
+        unsafe = request.method not in {"GET", "HEAD", "OPTIONS"}
+        if request.blueprint == "qbittorrent":
+            # This API has its own login, cookie and answers; see routes/qbittorrent.py.
+            return None
         if not enabled():
+            # Without a login the browser of anybody in the network is the key, so foreign pages must not use it.
+            if unsafe and request.path.startswith("/api/") and not same_origin_request():
+                return _cross_origin_response()
             return None
 
         endpoint = request.endpoint or ""
@@ -726,6 +908,8 @@ def install_guards(app) -> None:
             return None
         g.api_token_authenticated = False
         if auth_bypassed_request():
+            if unsafe and not same_origin_request():
+                return _cross_origin_response()
             return None
         if request.path.startswith("/api/"):
             token_user = authenticate_api_token(_request_api_token())
@@ -734,6 +918,8 @@ def install_guards(app) -> None:
                 g.api_token_authenticated = True
         if not getattr(g, "api_user_id", None):
             authenticate_external_user()
+        if unsafe and not getattr(g, "api_token_authenticated", False) and not same_origin_request():
+            return _cross_origin_response()
         if endpoint in PUBLIC_ENDPOINTS:
             return None
         if not current_user_id():
@@ -756,8 +942,6 @@ def install_guards(app) -> None:
             if profile_id and not can_access_profile(profile_id):
                 return jsonify({"ok": False, "error": "Profile access denied"}), 403
         if request.method not in {"GET", "HEAD", "OPTIONS"}:
-            if request.path.startswith("/api/") and not getattr(g, "api_token_authenticated", False) and not same_origin_request():
-                return jsonify({"ok": False, "error": "Cross-origin API request blocked"}), 403
             if request.path.startswith("/api/profiles") and not request.path.endswith("/activate") and not is_admin(user):
                 return jsonify({"ok": False, "error": "Admin only"}), 403
             profile_id = _request_profile_id()
@@ -769,11 +953,8 @@ def install_guards(app) -> None:
 def _request_profile_id() -> int | None:
     if request.view_args and request.view_args.get("profile_id"):
         return int(request.view_args["profile_id"])
-    payload = {}
-    try:
-        payload = request.get_json(silent=True) or {}
-    except Exception:
-        payload = {}
+    payload = request.get_json(silent=True)
+    payload = payload if isinstance(payload, dict) else {}
     raw_id = request.args.get("profile_id") or request.form.get("profile_id") or payload.get("profile_id")
     if raw_id not in (None, ""):
         try:

@@ -1,14 +1,23 @@
 from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 from ..config import TRAFFIC_HISTORY_RETENTION_DAYS
 from ..db import connect, utcnow
 from . import retention
 
 _LAST_WRITE: dict[int, float] = {}
+_PENDING: dict[int, list[int]] = {}  # speed samples since the last write: count, sum down, sum up
 WRITE_EVERY_SECONDS = 60
-MINUTE_RESOLUTION_HOURS = 3
-HOURLY_RESOLUTION_HOURS = 24
+# One row per minute for a day and one per hour for 90 days is about 3600 small rows per profile.
+MINUTE_RESOLUTION_HOURS = 24
+HOURLY_RESOLUTION_HOURS = 91 * 24
+DAY = 86400
+# Length of a range and of one point on its chart, in seconds.
+RANGES = {
+    "15m": (900, 60), "1h": (3600, 60), "3h": (3 * 3600, 60), "6h": (6 * 3600, 300), "24h": (DAY, 900),
+    "7d": (7 * DAY, 3600), "30d": (30 * DAY, DAY), "90d": (90 * DAY, DAY),
+}
 
 
 def _now_ts() -> float:
@@ -19,42 +28,21 @@ def record(profile_id: int, down_rate: int = 0, up_rate: int = 0, total_down: in
     """Store compact transfer samples. One sample per minute per profile keeps SQLite small."""
     profile_id = int(profile_id)
     now_ts = _now_ts()
+    pending = _PENDING.setdefault(profile_id, [0, 0, 0])
+    pending[0] += 1
+    pending[1] += int(down_rate or 0)
+    pending[2] += int(up_rate or 0)
     if not force and now_ts - _LAST_WRITE.get(profile_id, 0.0) < WRITE_EVERY_SECONDS:
         return
     _LAST_WRITE[profile_id] = now_ts
+    # The mean of all samples since the last write; a single one would show a random moment of the minute.
+    count, down_sum, up_sum = _PENDING.pop(profile_id)
     with connect() as conn:
         conn.execute(
             "INSERT INTO traffic_history(profile_id,down_rate,up_rate,total_down,total_up,created_at) VALUES(?,?,?,?,?,?)",
-            (profile_id, int(down_rate or 0), int(up_rate or 0), int(total_down or 0), int(total_up or 0), utcnow()),
+            (profile_id, round(down_sum / count), round(up_sum / count), int(total_down or 0), int(total_up or 0), utcnow()),
         )
     retention.cleanup()
-
-
-def _range_to_cutoff(range_name: str) -> datetime:
-    now = datetime.now(timezone.utc)
-    if range_name == "15m":
-        return now - timedelta(minutes=15)
-    if range_name == "1h":
-        return now - timedelta(hours=1)
-    if range_name == "3h":
-        return now - timedelta(hours=3)
-    if range_name == "6h":
-        return now - timedelta(hours=6)
-    if range_name == "24h":
-        return now - timedelta(hours=24)
-    if range_name == "30d":
-        return now - timedelta(days=30)
-    if range_name == "90d":
-        return now - timedelta(days=90)
-    return now - timedelta(days=7)
-
-
-def _bucket_for(range_name: str) -> str:
-    if range_name in {"15m", "1h", "3h"}:
-        return "%Y-%m-%d %H:%M"
-    if range_name in {"6h", "24h"}:
-        return "%Y-%m-%d %H:00"
-    return "%Y-%m-%d"
 
 
 def _row_value(row: Any, key: str, index: int, default: Any = 0) -> Any:
@@ -206,12 +194,29 @@ def compact_for_charts(conn: Any, now: datetime | None = None) -> dict[str, int]
     }
 
 
-def history(profile_id: int, range_name: str = "7d") -> dict[str, Any]:
-    # Note: History reads understand both raw samples and persisted rollups so the API contract stays unchanged after housekeeping.
-    cutoff = _range_to_cutoff(range_name)
-    bucket = _bucket_for(range_name)
-    cutoff_s = cutoff.isoformat(timespec="seconds")
-    bucket_name = "minute" if range_name in {"15m", "1h", "3h"} else ("hour" if range_name in {"6h", "24h"} else "day")
+def _timezone(name: str, offset_minutes: int) -> Any:
+    """The browser's time zone. A system without time zone data still gets the browser's current offset."""
+    try:
+        return ZoneInfo(name)
+    except (KeyError, ValueError, OSError):
+        return timezone(timedelta(minutes=max(-1439, min(1439, offset_minutes))))
+
+
+def history(profile_id: int, range_name: str = "7d", tz_name: str = "", tz_offset: int = 0, now: datetime | None = None) -> dict[str, Any]:
+    """Return average speeds and moved data per chart point. ``time`` is the start of a point in Unix seconds."""
+    if range_name not in RANGES:
+        range_name = "7d"
+    length, step = RANGES[range_name]
+    zone = _timezone(tz_name, tz_offset)
+    end = now or datetime.now(timezone.utc)
+    start = end.timestamp() - length
+
+    def day_start(value: datetime) -> float:
+        return value.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+
+    # Whole points only: half a day at the left edge would look like a slow day.
+    start = day_start(datetime.fromtimestamp(start, zone)) if step == DAY else start - start % step
+    start_s = datetime.fromtimestamp(start, timezone.utc).isoformat(timespec="seconds")
     with connect() as conn:
         raw = conn.execute(
             """
@@ -220,44 +225,54 @@ def history(profile_id: int, range_name: str = "7d") -> dict[str, Any]:
             WHERE profile_id=? AND created_at >= ?
             ORDER BY created_at ASC, id ASC
             """,
-            (int(profile_id), cutoff_s),
+            (int(profile_id), start_s),
         ).fetchall()
+        before = conn.execute(
+            "SELECT total_down, total_up FROM traffic_history WHERE profile_id=? AND created_at < ? ORDER BY created_at DESC, id DESC LIMIT 1",
+            (int(profile_id), start_s),
+        ).fetchone()
 
-    rows_by_bucket: dict[str, dict[str, Any]] = {}
-    prev_down = prev_up = None
+    # Rows merged by an older version may cover more time than one point; the chart then uses longer points.
+    widest = max((int(_row_value(r, "sample_count", 6, 1) or 1) for r in raw), default=1)
+    if widest > 90:
+        step = DAY
+    elif widest > max(3, step / 60 * 1.5):
+        step = max(step, 3600)
+
+    points: dict[float, dict[str, Any]] = {}
+    prev_down = _row_value(before, "total_down", 0, None) if before else None
+    prev_up = _row_value(before, "total_up", 1, None) if before else None
     for r in raw:
-        created = str(_row_value(r, "created_at", 7, ""))
         try:
-            dt = datetime.fromisoformat(created.replace("Z", "+00:00"))
-        except Exception:
+            dt = datetime.fromisoformat(str(_row_value(r, "created_at", 7, "")).replace("Z", "+00:00"))
+        except ValueError:
             continue
-        b = dt.strftime(bucket)
-        item = rows_by_bucket.setdefault(b, {"bucket": b, "avg_down_rate": 0, "avg_up_rate": 0, "downloaded": 0, "uploaded": 0, "samples": 0})
-        down_rate = int(_row_value(r, "down_rate", 0, 0) or 0)
-        up_rate = int(_row_value(r, "up_rate", 1, 0) or 0)
-        total_down = int(_row_value(r, "total_down", 2, 0) or 0)
-        total_up = int(_row_value(r, "total_up", 3, 0) or 0)
-        stored_downloaded = _row_value(r, "downloaded", 4, None)
-        stored_uploaded = _row_value(r, "uploaded", 5, None)
-        sample_count = max(1, int(_row_value(r, "sample_count", 6, 1) or 1))
-        item["avg_down_rate"] += down_rate * sample_count
-        item["avg_up_rate"] += up_rate * sample_count
-        item["samples"] += sample_count
-        if stored_downloaded is not None:
-            item["downloaded"] += max(0, int(stored_downloaded or 0))
-        elif prev_down is not None and total_down >= prev_down:
-            item["downloaded"] += total_down - prev_down
-        if stored_uploaded is not None:
-            item["uploaded"] += max(0, int(stored_uploaded or 0))
-        elif prev_up is not None and total_up >= prev_up:
-            item["uploaded"] += total_up - prev_up
+        weight = max(1, int(_row_value(r, "sample_count", 6, 1) or 1))
+        if step == DAY:
+            # A row that covers a whole day belongs to its UTC date, not to the local date of its last sample.
+            local = datetime(dt.year, dt.month, dt.day, tzinfo=zone) if weight > 90 else dt.astimezone(zone)
+            at = day_start(local)
+        else:
+            at = dt.timestamp() - dt.timestamp() % step
+        item = points.setdefault(at, {"time": int(at), "bucket": datetime.fromtimestamp(at, zone).isoformat(timespec="minutes"),
+                                      "avg_down_rate": 0, "avg_up_rate": 0, "downloaded": 0, "uploaded": 0, "samples": 0})
+        item["avg_down_rate"] += int(_row_value(r, "down_rate", 0, 0) or 0) * weight
+        item["avg_up_rate"] += int(_row_value(r, "up_rate", 1, 0) or 0) * weight
+        item["samples"] += weight
+        total_down, total_up = int(_row_value(r, "total_down", 2, 0) or 0), int(_row_value(r, "total_up", 3, 0) or 0)
+        for key, stored, total, previous in (
+            ("downloaded", _row_value(r, "downloaded", 4, None), total_down, prev_down),
+            ("uploaded", _row_value(r, "uploaded", 5, None), total_up, prev_up),
+        ):
+            if stored is not None:
+                item[key] += max(0, int(stored))
+            elif previous is not None and total >= previous:
+                item[key] += total - previous
         prev_down, prev_up = total_down, total_up
 
-    rows = []
-    for item in rows_by_bucket.values():
-        samples = max(1, int(item["samples"] or 1))
-        item["avg_down_rate"] = round(item["avg_down_rate"] / samples)
-        item["avg_up_rate"] = round(item["avg_up_rate"] / samples)
-        rows.append(item)
-    rows.sort(key=lambda x: x["bucket"])
-    return {"range": range_name, "bucket": bucket_name, "retention_days": TRAFFIC_HISTORY_RETENTION_DAYS, "rows": rows}
+    rows = [points[at] for at in sorted(points)]
+    for item in rows:
+        item["avg_down_rate"] = round(item["avg_down_rate"] / item["samples"])
+        item["avg_up_rate"] = round(item["avg_up_rate"] / item["samples"])
+    return {"range": range_name, "bucket": "day" if step == DAY else "hour" if step == 3600 else "minute", "bucket_seconds": step,
+            "start": int(start), "end": int(end.timestamp()), "retention_days": TRAFFIC_HISTORY_RETENTION_DAYS, "rows": rows}

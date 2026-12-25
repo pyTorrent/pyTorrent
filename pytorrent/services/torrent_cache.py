@@ -4,7 +4,14 @@ from time import time
 from . import rtorrent, operation_logs
 
 # Note: Queued is a live filter state, so it must be patched together with the other volatile torrent fields.
-_LIVE_KEYS = {"state", "active", "paused", "queued", "complete", "completed_bytes", "progress", "ratio", "up_rate", "up_rate_h", "down_rate", "down_rate_h", "eta_seconds", "eta_h", "up_total", "up_total_h", "down_total", "down_total_h", "to_download", "to_download_h", "peers", "seeds", "message", "status", "post_check", "hashing"}
+_LIVE_KEYS = {"state", "active", "paused", "queued", "complete", "completed_bytes", "progress", "ratio", "up_rate", "up_rate_h", "down_rate", "down_rate_h", "eta_seconds", "eta_h", "up_total", "up_total_h", "down_total", "down_total_h", "to_download", "to_download_h", "peers", "seeds", "message", "status", "post_check", "check_failed", "hashing", "open", "label", "pause_marker", "after_check", "last_activity"}
+
+
+def _keep_last_activity(row: dict, previous: dict | None) -> None:
+    """rTorrent only reports current speeds, so the time of the last transfer has to survive between polls."""
+    if previous and not row.get("last_activity"):
+        row["last_activity"] = previous.get("last_activity") or 0
+
 
 class TorrentCache:
     def __init__(self):
@@ -13,7 +20,7 @@ class TorrentCache:
         self._errors: dict[int, str] = {}
         self._updated_at: dict[int, float] = {}
         self._refresh_locks: dict[int, Lock] = {}
-
+        self._generation: dict[int, int] = {}
 
     def _refresh_lock(self, profile_id: int) -> Lock:
         # Note: One full refresh lane per profile prevents duplicate d.multicall2 calls while preserving explicit refresh semantics.
@@ -23,6 +30,7 @@ class TorrentCache:
                 lock = Lock()
                 self._refresh_locks[profile_id] = lock
             return lock
+
     def snapshot(self, profile_id: int) -> list[dict]:
         with self._lock:
             return list(self._data.get(profile_id, {}).values())
@@ -55,6 +63,13 @@ class TorrentCache:
         finally:
             lock.release()
 
+    def current(self, profile: dict, max_age_seconds: float = 20.0) -> list[dict]:
+        """Return the list the poller has just read. Reading a large rTorrent again takes seconds."""
+        result = self.refresh_if_stale(profile, max_age_seconds)
+        if not result.get("ok"):
+            raise RuntimeError(str(result.get("error") or "rTorrent did not return the torrent list"))
+        return self.snapshot(int(profile["id"]))
+
     def clear_profile(self, profile_id: int) -> int:
         """Clear cached torrent rows for one profile and return removed row count."""
         # Note: Cleanup clears only in-memory rows for the selected profile; rTorrent data is untouched.
@@ -72,11 +87,16 @@ class TorrentCache:
         # Note: The fast poller uses this lightweight path so speeds/statuses can update often while the full list poller stays slower.
         profile_id = int(profile["id"])
         try:
+            with self._lock:
+                generation = self._generation.get(profile_id, 0)
             rows = rtorrent.list_torrent_live_stats(profile)
             live = {t["hash"]: t for t in rows if t.get("hash")}
             with self._lock:
-                old = dict(self._data.get(profile_id, {}))
-                old_for_logs = {h: dict(row) for h, row in old.items()}
+                if self._generation.get(profile_id, 0) != generation:
+                    # A full refresh finished in the meantime; these older values must not replace its rows.
+                    return {"ok": True, "profile_id": profile_id, "updated": [], "missing": [], "unknown": [], "requires_full_refresh": False}
+                old = self._data.get(profile_id, {})
+                fresh = dict(old)
                 if not old:
                     self._errors[profile_id] = ""
                     return {"ok": True, "profile_id": profile_id, "updated": [], "missing": [], "unknown": list(live.keys()), "requires_full_refresh": bool(live)}
@@ -85,22 +105,26 @@ class TorrentCache:
                     current = old.get(h)
                     if not current:
                         continue
+                    _keep_last_activity(live_row, current)
                     patch = {"hash": h}
                     for key in _LIVE_KEYS:
                         if key in live_row and current.get(key) != live_row.get(key):
                             patch[key] = live_row.get(key)
                     if len(patch) > 1:
-                        current.update({k: v for k, v in patch.items() if k != "hash"})
+                        # Rows are replaced, never edited: other threads may still be reading the old one.
+                        fresh[h] = {**current, **patch}
                         updated.append(patch)
                 missing = [h for h in old.keys() if h not in live]
                 unknown = [h for h in live.keys() if h not in old]
-                self._data[profile_id] = old
+                # The check of these torrents has ended and their previous state still has to be restored.
+                checked = any(row.get("after_check") and not row.get("hashing") and not row.get("check_failed") for row in live.values())
+                self._data[profile_id] = fresh
                 self._errors[profile_id] = ""
                 self._updated_at[profile_id] = time()
             if updated:
                 # Note: Low CPU mode can postpone full-list polling, so live completion transitions must still reach operation logs.
-                operation_logs.record_cache_diff(profile_id, [], [], updated, old_for_logs)
-            return {"ok": True, "profile_id": profile_id, "updated": updated, "missing": missing, "unknown": unknown, "requires_full_refresh": bool(missing or unknown)}
+                operation_logs.record_cache_diff(profile_id, [], [], updated, old)
+            return {"ok": True, "profile_id": profile_id, "updated": updated, "missing": missing, "unknown": unknown, "requires_full_refresh": bool(missing or unknown or checked)}
         except Exception as exc:
             error = rtorrent.rtorrent_error_message(exc)
             with self._lock:
@@ -121,6 +145,8 @@ class TorrentCache:
                 old = dict(self._data.get(profile_id, {}))
             post_check_changes = rtorrent.apply_post_check_policy(profile, rows, old)
             fresh = {t["hash"]: t for t in rows}
+            for h, row in fresh.items():
+                _keep_last_activity(row, old.get(h))
             with self._lock:
                 added = [v for h, v in fresh.items() if h not in old]
                 removed = [h for h in old.keys() if h not in fresh]
@@ -136,6 +162,7 @@ class TorrentCache:
                     if len(patch) > 1:
                         updated.append(patch)
                 self._data[profile_id] = fresh
+                self._generation[profile_id] = self._generation.get(profile_id, 0) + 1
                 self._errors[profile_id] = ""
                 self._updated_at[profile_id] = time()
             if old:

@@ -1,4 +1,5 @@
 from __future__ import annotations
+from collections import Counter
 from typing import Any
 from threading import RLock
 import time
@@ -208,12 +209,6 @@ def _run_path_browse_job(profile: dict, base: str, max_dirs: int) -> str:
             _rt_execute_once_allow_timeout(c, "execute.throw", "sh", "-c", cleanup_script, "pytorrent-browse-clean", output_path, status_path)
         except Exception:
             pass
-
-
-def _path_browse_script(search_mode: bool) -> str:
-    """Keep the legacy helper available for callers that inspect the raw browse command."""
-    # Note: The returned worker is now launched by _run_path_browse_job with locking and a hard timeout.
-    return _path_browse_worker_script()
 
 
 def _path_listing_cache_key(profile: dict, base: str) -> tuple[int, str]:
@@ -837,6 +832,9 @@ def _disk_usage_for_path(profile: dict, path: str, allow_parent_fallback: bool =
     try:
         return _remote_df_usage(profile, clean_path)
     except Exception as remote_exc:
+        if profile.get("is_remote"):
+            # The same path on this machine is another disk; a wrong number could stop or delete downloads.
+            return {"ok": False, "path": clean_path, "source_path": clean_path, "error": str(remote_exc), "percent": 0}
         try:
             usage = _statvfs_usage(clean_path)
             usage.update({"path": clean_path, "source_path": clean_path, "fallback": False, "measure_source": "local-statvfs", "warning": str(remote_exc)})
@@ -877,7 +875,6 @@ def disk_usage_for_default_path(profile: dict) -> dict:
 
 def disk_usage_for_paths(profile: dict, paths: list[str] | None = None, mode: str = 'default', selected_path: str = '') -> dict:
     # Note: Aggregate/selected modes measure exact user paths on the rTorrent host; they do not fall back to parent/root partitions.
-    default_path = default_download_path(profile)
     mode = mode if mode in {'default', 'selected', 'aggregate'} else 'default'
     user_paths: list[str] = []
     for item in paths or []:
@@ -890,16 +887,16 @@ def disk_usage_for_paths(profile: dict, paths: list[str] | None = None, mode: st
     elif mode == 'aggregate':
         source_paths = list(user_paths)
     else:
-        source_paths = [default_path]
-    if mode in {'selected', 'aggregate'} and not source_paths:
-        source_paths = [default_path]
+        source_paths = []
+    # rTorrent is asked for its default directory only when that directory is measured.
+    source_paths = source_paths or [default_download_path(profile)]
     clean_paths: list[str] = []
     for item in source_paths:
         path = _remote_clean_path(str(item or '').strip())
         if path and path not in clean_paths:
             clean_paths.append(path)
     entries = [_disk_usage_for_path(profile, path, allow_parent_fallback=(mode == 'default')) for path in clean_paths]
-    chosen = entries[0] if entries else _disk_usage_for_path(profile, default_path, allow_parent_fallback=True)
+    chosen = entries[0] if entries else _disk_usage_for_path(profile, default_download_path(profile), allow_parent_fallback=True)
     if mode == 'selected' and selected_path:
         chosen = next((x for x in entries if x.get('path') == selected_path), chosen)
     elif mode == 'aggregate':
@@ -935,15 +932,6 @@ def _adaptive_meta_ttl(duration_ms: float) -> float:
     return 3.0
 
 
-def _multicall_unwrap(value: Any) -> Any:
-    # Note: Normalize one XML-RPC multicall slot without issuing any secondary getter request.
-    if isinstance(value, dict) and ("faultCode" in value or "faultString" in value):
-        return None
-    if isinstance(value, (list, tuple)) and len(value) == 1:
-        return value[0]
-    return value
-
-
 def _rtorrent_meta_multicall(c: Any) -> dict[str, Any]:
     """Read footer metadata through one XML-RPC system.multicall."""
     # Note: pyTorrent communicates with rTorrent through XML-RPC/SCGI, where system.multicall is a built-in XML-RPC method; getter aliases stay in the same request for per-field compatibility.
@@ -954,33 +942,29 @@ def _rtorrent_meta_multicall(c: Any) -> dict[str, Any]:
         "up_limit": ("throttle.global_up.max_rate",),
         "open_sockets": ("network.open_sockets",),
         "max_open_sockets": ("network.max_open_sockets",),
-        "open_files": ("network.open_files", "network.current_open_files", "network.open_file_count"),
+        "open_files": ("network.open_files",),
         "max_open_files": ("network.max_open_files",),
-        "open_http": ("network.http.open", "network.http.current_open", "network.http.current_opened", "network.http.open_sockets"),
-        "max_open_http": ("network.http.max_open",),
+        "open_http": ("network.http.current_open",),
+        "max_open_http": ("network.http.max_open", "network.http.max_total_connections"),
         "max_downloads_global": ("throttle.max_downloads.global",),
         "max_uploads_global": ("throttle.max_uploads.global",),
-        "port_range": ("network.port_range",),
-        "port_open": ("network.port_open", "network.open_port"),
-        "rtorrent_time": ("system.time_seconds", "system.time"),
+        "port_range": ("network.port_range", "network.listen.port.range"),
+        "port_open": ("network.port_open", "network.listen.port"),
+        "rtorrent_time": ("system.time_seconds",),
     }
-    calls: list[dict[str, Any]] = []
+    calls: list[tuple] = []
     mapping: list[tuple[str, str]] = []
     for key, method_names in groups.items():
         for method_name in method_names:
-            for candidate in _rtorrent_read_candidates(method_name):
-                calls.append({"methodName": candidate, "params": []})
-                mapping.append((key, candidate))
-    raw = c.call("system.multicall", calls)
-    if not isinstance(raw, (list, tuple)) or len(raw) != len(calls):
-        raise RuntimeError("Invalid system.multicall response from rTorrent")
+            calls.append((method_name,))
+            mapping.append((key, method_name))
+    raw = c.multicall(calls)
     values: dict[str, Any] = {}
     for (key, _method), item in zip(mapping, raw):
         if key in values and values[key] not in (None, ""):
             continue
-        value = _multicall_unwrap(item)
-        if value not in (None, ""):
-            values[key] = value
+        if not isinstance(item, Fault) and item not in (None, ""):
+            values[key] = item
     return values
 
 
@@ -1075,20 +1059,6 @@ def _safe_rtorrent_int(callable_obj, default=None):
 
 
 
-def _rtorrent_read_candidates(method_name: str) -> tuple[str, ...]:
-    """Return getter variants used by different rTorrent XMLRPC builds."""
-    name = str(method_name or "").strip()
-    if not name:
-        return tuple()
-    candidates = [name]
-    if not name.endswith("="):
-        candidates.append(f"{name}=")
-    else:
-        candidates.append(name.rstrip("="))
-    return tuple(dict.fromkeys(candidates))
-
-
-
 def system_status(profile: dict, rows: list[dict] | None = None, *, include_disk: bool = True) -> dict:
     # Note: Callers that use the configured disk-monitor cache can skip the redundant default-directory disk probe.
     c = client_for(profile)
@@ -1099,19 +1069,20 @@ def system_status(profile: dict, rows: list[dict] | None = None, *, include_disk
     else:
         rows = list(rows)
     # Note: ruTorrent-style footer metadata is cached adaptively; live speeds still come from fresh torrent rows.
-    checking_count = sum(1 for t in rows if t.get("status") == "Checking" or int(t.get("hashing") or 0) > 0)
-    active_downloads = sum(1 for t in rows if not t["complete"] and t["state"] and not t.get("paused") and t.get("status") != "Checking")
-    active_uploads = sum(1 for t in rows if t["complete"] and t["state"] and not t.get("paused"))
+    statuses = Counter(str(t.get("status") or "") for t in rows)
+    active_downloads, active_uploads = statuses["Downloading"], statuses["Seeding"]
     status = {
         "ok": True,
         "version": meta.get("version"),
         "library_version": meta.get("library_version"),
         "total": len(rows),
         "active": sum(1 for t in rows if t["state"]),
-        "seeding": sum(1 for t in rows if t["complete"] and t["state"] and not t.get("paused")),
-        "leeching": sum(1 for t in rows if not t["complete"] and t["state"] and not t.get("paused") and t.get("status") != "Checking"),
-        "checking": checking_count,
-        "paused": sum(1 for t in rows if t.get("paused")),
+        "seeding": active_uploads,
+        "leeching": active_downloads,
+        "checking": statuses["Checking"],
+        "queued": statuses["Queued"],
+        "error": statuses["Error"],
+        "paused": statuses["Paused"],
         "stopped": sum(1 for t in rows if not t["state"]),
         "down_rate": sum(t["down_rate"] for t in rows),
         "down_rate_h": human_rate(sum(t["down_rate"] for t in rows)),

@@ -90,8 +90,3 @@ def restore_limits_if_current(profile_id: int, requested: dict | None, previous:
         else:
             conn.execute("DELETE FROM profile_speed_limits WHERE profile_id=?", (pid,))
     return True
-
-
-def delete_limits(profile_id: int) -> None:
-    with connect() as conn:
-        conn.execute("DELETE FROM profile_speed_limits WHERE profile_id=?", (int(profile_id or 0),))

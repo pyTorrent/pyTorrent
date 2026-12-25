@@ -5,19 +5,6 @@ from time import time
 
 SUMMARY_CACHE_TTL_SECONDS = 60
 
-_ERROR_PATTERNS = (
-    "error",
-    "failed",
-    "failure",
-    "timeout",
-    "timed out",
-    "tracker",
-    "could not",
-    "cannot",
-    "refused",
-    "unreachable",
-    "denied",
-)
 _SUMMARY_TYPES = ("all", "downloading", "queued", "seeding", "paused", "checking", "error", "post_check", "stopped")
 _summary_cache: dict[int, dict] = {}
 _summary_lock = RLock()
@@ -30,39 +17,24 @@ def _number(row: dict, key: str) -> int:
         return 0
 
 
-def _has_error(row: dict) -> bool:
-    message = str(row.get("message") or "").strip().lower()
-    return bool(message and any(pattern in message for pattern in _ERROR_PATTERNS))
+# Words in a tracker message that mean a problem. Tracker messages do not change the torrent status.
+_ERROR_PATTERNS = ("error", "fail", "timeout", "timed out", "tracker", "could not", "couldn't", "cannot", "refused", "unreachable", "denied", "unregistered")
+_TYPE_BY_STATUS = {
+    "Downloading": "downloading", "Queued": "queued", "Seeding": "seeding", "Paused": "paused",
+    "Checking": "checking", "Post-check": "post_check", "Stopped": "stopped",
+}
 
 
-def _is_checking(row: dict) -> bool:
-    return str(row.get("status") or "") == "Checking" or _number(row, "hashing") > 0
-
-
-def _matches(row: dict, summary_type: str) -> bool:
+def _summary_types(row: dict) -> list[str]:
+    """The status is decided in one place, state.classify(); every torrent is in one status group only."""
     status = str(row.get("status") or "")
-    checking = _is_checking(row)
-    if summary_type == "all":
-        return True
-    if summary_type == "downloading":
-        return not checking and not bool(row.get("complete")) and bool(row.get("state")) and not bool(row.get("paused")) and str(row.get("status") or "") != "Queued"
-    if summary_type == "queued":
-        return not checking and (bool(row.get("queued")) or str(row.get("status") or "") == "Queued")
-    if summary_type == "seeding":
-        return not checking and bool(row.get("complete")) and bool(row.get("state")) and not bool(row.get("paused"))
-    if summary_type == "paused":
-        return not checking and (bool(row.get("paused")) or status == "Paused")
-    if summary_type == "checking":
-        return checking
-    if summary_type == "error":
-        return _has_error(row)
-    if summary_type == "post_check":
-        # Note: Post-check is counted separately from Stopped so automation can target it safely.
-        return str(row.get("status") or "") == "Post-check" or bool(row.get("post_check"))
-    if summary_type == "stopped":
-        # Note: Stopped count follows the UI filter exactly and excludes app-level post-check waiting rows.
-        return not checking and not bool(row.get("state")) and str(row.get("status") or "") != "Post-check" and not bool(row.get("post_check"))
-    return False
+    types = ["all"]
+    if status in _TYPE_BY_STATUS:
+        types.append(_TYPE_BY_STATUS[status])
+    message = str(row.get("message") or "").lower()
+    if status == "Error" or (message and any(pattern in message for pattern in _ERROR_PATTERNS)):
+        types.append("error")
+    return types
 
 
 def _empty_bucket() -> dict:
@@ -83,18 +55,17 @@ def _empty_bucket() -> dict:
 def build_summary(rows: list[dict]) -> dict:
     filters = {summary_type: _empty_bucket() for summary_type in _SUMMARY_TYPES}
     for row in rows:
-        for summary_type in _SUMMARY_TYPES:
-            if not _matches(row, summary_type):
-                continue
+        size = _number(row, "size")
+        completed = min(size, _number(row, "completed_bytes")) if size else _number(row, "completed_bytes")
+        down_total, up_total = _number(row, "down_total"), _number(row, "up_total")
+        for summary_type in _summary_types(row):
             bucket = filters[summary_type]
             bucket["count"] += 1
-            size = _number(row, "size")
-            completed = min(size, _number(row, "completed_bytes")) if size else _number(row, "completed_bytes")
             bucket["size"] += size
             bucket["completed_bytes"] += completed
             bucket["disk_bytes"] += completed
-            bucket["down_total"] += _number(row, "down_total")
-            bucket["up_total"] += _number(row, "up_total")
+            bucket["down_total"] += down_total
+            bucket["up_total"] += up_total
     for bucket in filters.values():
         bucket["remaining_bytes"] = max(0, bucket["size"] - bucket["completed_bytes"])
         if bucket["size"] > 0:
@@ -124,12 +95,14 @@ def cached_summary(profile_id: int, rows: list[dict], force: bool = False) -> di
             result = deepcopy(cached)
             result["cached"] = True
             return result
-        result = build_summary(rows or [])
-        # Do not cache an empty cold-start snapshot. On first connection the cache may be populated
-        # before rTorrent refresh finishes, which would otherwise show zeros for the full TTL.
-        if rows_count > 0 or force:
+    # Counting tens of thousands of torrents takes a while, and the summaries of other profiles must not wait for it.
+    result = build_summary(rows or [])
+    # Do not cache an empty cold-start snapshot. On first connection the cache may be populated
+    # before rTorrent refresh finishes, which would otherwise show zeros for the full TTL.
+    if rows_count > 0 or force:
+        with _summary_lock:
             _summary_cache[int(profile_id)] = deepcopy(result)
-        return result
+    return result
 
 
 def invalidate_summary(profile_id: int | None = None) -> None:

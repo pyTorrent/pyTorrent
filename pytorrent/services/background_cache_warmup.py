@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+import math
 import os
 import threading
 import time
@@ -8,6 +10,7 @@ from ..db import connect, default_user_id
 from . import port_check, preferences, rtorrent, tracker_cache
 from .torrent_cache import torrent_cache
 
+LOGGER = logging.getLogger(__name__)
 STARTUP_DELAY_SECONDS = 60
 DEFAULT_TRACKER_INTERVAL_SECONDS = 15 * 60
 DEFAULT_PORT_INTERVAL_SECONDS = port_check.PORT_CHECK_FAILURE_CACHE_SECONDS
@@ -104,7 +107,9 @@ def _warm_tracker_profile(profile: dict[str, Any]) -> None:
         _remember("tracker_warmup", profile_id, {"ok": True, "skipped": True, "reason": "no_torrents"})
         return
 
-    loader = lambda h: rtorrent.torrent_trackers(profile, h)
+    if torrent_cache.error(profile_id) == "":
+        tracker_cache.forget_removed(profile_id, hashes)
+    loader = lambda batch: rtorrent.torrent_tracker_urls(profile, batch)
     summary = tracker_cache.summary(profile, hashes, loader, scan_limit=tracker_cache.TRACKER_SCAN_LIMIT, include_favicons=False)
     warming = False
     if int(summary.get("pending") or 0) > 0:
@@ -181,17 +186,23 @@ def start_scheduler(socketio=None) -> None:
         while True:
             now = time.monotonic()
             next_sleep = 60.0
-            for profile in _profiles():
+            try:
+                profiles = _profiles()
+            except Exception:
+                # A locked database must not end this thread for good.
+                LOGGER.exception("The profiles for the cache warmup could not be read")
+                profiles = []
+            for profile in profiles:
                 profile_id = int(profile.get("id") or 0)
                 if not profile_id:
                     continue
-                if now - float(last_tracker.get(profile_id) or 0.0) >= tracker_interval:
+                if now - float(last_tracker.get(profile_id, -math.inf)) >= tracker_interval:
                     last_tracker[profile_id] = now
                     try:
                         _warm_tracker_profile(profile)
                     except Exception as exc:
                         _remember("tracker_warmup", profile_id, {"ok": False, "error": str(exc)})
-                if now - float(last_port.get(profile_id) or 0.0) >= port_interval:
+                if now - float(last_port.get(profile_id, -math.inf)) >= port_interval:
                     last_port[profile_id] = now
                     try:
                         _check_port_profile(profile)
@@ -199,8 +210,8 @@ def start_scheduler(socketio=None) -> None:
                         _remember("port_check", profile_id, {"ok": False, "error": str(exc)})
                 next_sleep = min(
                     next_sleep,
-                    max(1.0, tracker_interval - (time.monotonic() - float(last_tracker.get(profile_id) or 0.0))),
-                    max(1.0, port_interval - (time.monotonic() - float(last_port.get(profile_id) or 0.0))),
+                    max(1.0, tracker_interval - (time.monotonic() - float(last_tracker.get(profile_id, -math.inf)))),
+                    max(1.0, port_interval - (time.monotonic() - float(last_port.get(profile_id, -math.inf)))),
                 )
             sleep_for = max(5.0, min(60.0, next_sleep))
             if socketio:

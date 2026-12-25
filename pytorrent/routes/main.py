@@ -2,16 +2,13 @@ from __future__ import annotations
 
 from pathlib import Path
 import json
-from urllib.parse import quote, unquote, urlsplit
-import queue
-import tempfile
-import threading
-import zipfile
+from urllib.parse import unquote, urlsplit
 
-from flask import Blueprint, render_template, Response, request, redirect, url_for, abort, send_file, stream_with_context
+from flask import Blueprint, render_template, Response, request, redirect, url_for, abort, send_file
 from ..services.preferences import get_preferences, list_profiles, active_profile, get_profile, BOOTSTRAP_THEMES, PYTORRENT_THEMES, PYTORRENT_BOOTSTRAP_THEME_PREFIX, normalize_pytorrent_theme, UI_FRAMEWORKS, FONT_FAMILIES
 from ..services import auth, pdf_preview_links, rtorrent, prometheus_metrics
-from ..config import PYTORRENT_TMP_DIR, SMART_QUEUE_LABEL, SMART_QUEUE_STALLED_LABEL, METRICS_PATH
+from . import _downloads as downloads
+from ..config import SMART_QUEUE_LABEL, SMART_QUEUE_STALLED_LABEL, METRICS_PATH
 from ..services.frontend_assets import asset_path, bootstrap_css_path, static_hash
 from flask import current_app, send_from_directory
 
@@ -163,126 +160,6 @@ def _frontend_bootstrap_config(prefs: dict, profile: dict | None, current_user: 
     }
 
 
-def _attachment_headers(download_name: str, content_type: str = "application/octet-stream", disposition: str = "attachment") -> dict:
-    safe = Path(download_name or "download.bin").name or "download.bin"
-    safe_disposition = "inline" if disposition == "inline" else "attachment"
-    return {
-        "Content-Type": content_type,
-        "Content-Disposition": f"{safe_disposition}; filename*=UTF-8''{quote(safe)}",
-        "X-Content-Type-Options": "nosniff",
-    }
-
-
-def _cleanup_staged_file(profile: dict, path: str, local: bool = False) -> None:
-    if local:
-        try:
-            Path(path).unlink()
-        except Exception:
-            pass
-        return
-    rtorrent._remote_remove_staged(profile, path)
-    try:
-        tmp_prefix = str(PYTORRENT_TMP_DIR).rstrip("/") + "/pytorrent-download-"
-        if str(path).startswith(tmp_prefix) and Path(path).exists():
-            Path(path).unlink()
-    except Exception:
-        pass
-
-
-def _read_staged_file(profile: dict, path: str, local: bool = False) -> bytes:
-    if local:
-        return Path(path).read_bytes()
-    return b"".join(bytes(chunk) for chunk in rtorrent.iter_remote_file_chunks(profile, path) if chunk)
-
-
-def _safe_zip_name(name: str, fallback: str) -> str:
-    value = str(name or fallback).replace("\\", "/").lstrip("/")
-    parts = [part for part in value.split("/") if part not in ("", ".", "..")]
-    return "/".join(parts) or fallback
-
-
-class _ZipStream:
-    def __init__(self):
-        self.queue: queue.Queue[bytes | None] = queue.Queue(maxsize=16)
-        self.closed = False
-
-    def write(self, data):
-        if not data:
-            return 0
-        payload = bytes(data)
-        self.queue.put(payload)
-        return len(payload)
-
-    def flush(self):
-        return None
-
-    def close(self):
-        if not self.closed:
-            self.closed = True
-            self.queue.put(None)
-
-    def writable(self):
-        return True
-
-
-def _stream_torrent_files_zip(profile: dict, items: list[dict]):
-    writer = _ZipStream()
-    errors: list[BaseException] = []
-
-    def produce():
-        try:
-            with zipfile.ZipFile(writer, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
-                used = set()
-                for item in items:
-                    arcname = _safe_zip_name(str(item.get("path") or ""), f"file-{item.get('index', 0)}")
-                    base = arcname
-                    counter = 2
-                    while arcname in used:
-                        stem = Path(base).stem or "file"
-                        suffix = Path(base).suffix
-                        parent = str(Path(base).parent).replace(".", "", 1).strip("/")
-                        candidate = f"{stem}-{counter}{suffix}"
-                        arcname = f"{parent}/{candidate}" if parent else candidate
-                        counter += 1
-                    used.add(arcname)
-                    info = zipfile.ZipInfo(arcname)
-                    info.compress_type = zipfile.ZIP_STORED
-                    info.file_size = int(item.get("size") or 0)
-                    with archive.open(info, "w", force_zip64=True) as dest:
-                        for chunk in rtorrent.iter_remote_file_chunks(profile, item["remote_path"], size=int(item.get("size") or 0) or None):
-                            dest.write(chunk)
-        except BaseException as exc:
-            errors.append(exc)
-        finally:
-            writer.close()
-
-    threading.Thread(target=produce, name="pytorrent-token-zip-stream", daemon=True).start()
-    while True:
-        chunk = writer.queue.get()
-        if chunk is None:
-            break
-        yield chunk
-    if errors:
-        raise errors[0]
-
-
-def _send_staged_torrent_file(profile: dict, path: str, download_name: str, local: bool = False):
-    headers = _attachment_headers(download_name, "application/x-bittorrent")
-    if local:
-        data = Path(path).read_bytes()
-        _cleanup_staged_file(profile, path, local=True)
-        headers["Content-Length"] = str(len(data))
-        return Response(data, headers=headers)
-
-    def generate():
-        try:
-            yield from rtorrent.iter_remote_file_chunks(profile, path)
-        finally:
-            _cleanup_staged_file(profile, path, local=False)
-
-    return Response(stream_with_context(generate()), headers=headers, direct_passthrough=True)
-
-
 def _profile_for_temporary_target(target: dict):
     profile_id = int(target.get("profile_id") or 0)
     owner_user_id = int(target.get("user_id") or 0)
@@ -349,10 +226,13 @@ def login():
         ), 401
     error = ""
     if request.method == "POST":
-        user = auth.login_user(request.form.get("username", ""), request.form.get("password", ""))
+        try:
+            user = auth.login_user(request.form.get("username", ""), request.form.get("password", ""))
+            error = "Invalid username or password"
+        except auth.LoginThrottled as exc:
+            user, error = None, str(exc)
         if user:
             return redirect(next_url)
-        error = "Invalid username or password"
     return render_template("login.html", error=error, external_provider=None)
 
 
@@ -406,32 +286,11 @@ def pdf_preview(token: str):
     target = pdf_preview_links.get_pdf_preview_link(token)
     if not target:
         abort(404)
-    profile_id = int(target.get("profile_id") or 0)
-    owner_user_id = int(target.get("user_id") or 0)
-    if auth.enabled() and owner_user_id != auth.current_user_id():
-        abort(403)
-    if not auth.can_access_profile(profile_id):
-        abort(403)
-    profile = active_profile() if not profile_id else get_profile(profile_id)
-    if not profile:
-        abort(404)
+    profile = _profile_for_temporary_target(target)
     item = rtorrent.torrent_download_file_info(profile, target["torrent_hash"], int(target["file_index"]))
-    filename = Path(item.get("download_name") or "preview.pdf").name or "preview.pdf"
-    if Path(filename).suffix.lower() != ".pdf":
+    if Path(item.get("download_name") or "").suffix.lower() != ".pdf":
         abort(404)
-    size = int(item.get("size") or 0)
-    headers = {
-        "Content-Disposition": f"inline; filename*=UTF-8''{quote(filename)}",
-        "Content-Type": "application/pdf",
-        "X-Content-Type-Options": "nosniff",
-    }
-    if size > 0:
-        headers["Content-Length"] = str(size)
-
-    def generate():
-        yield from rtorrent.iter_remote_file_chunks(profile, item["remote_path"], size=size or None)
-
-    return Response(stream_with_context(generate()), headers=headers, direct_passthrough=True)
+    return downloads.send_torrent_data_file(profile, item, inline_pdf=True)
 
 
 @bp.get("/download/<token>")
@@ -442,73 +301,15 @@ def temporary_download(token: str):
         abort(404)
     profile = _profile_for_temporary_target(target)
     kind = str(target.get("kind") or "")
-
     if kind == "file_download":
-        item = rtorrent.torrent_download_file_info(profile, target["torrent_hash"], int(target["file_index"]))
-        size = int(item.get("size") or 0)
-        headers = _attachment_headers(item.get("download_name") or "file.bin")
-        if size > 0:
-            headers["Content-Length"] = str(size)
-
-        def generate_file():
-            yield from rtorrent.iter_remote_file_chunks(profile, item["remote_path"], size=size or None)
-
-        return Response(stream_with_context(generate_file()), headers=headers, direct_passthrough=True)
-
+        return downloads.send_torrent_data_file(profile, rtorrent.torrent_download_file_info(profile, target["torrent_hash"], int(target["file_index"])))
     if kind == "file_zip_download":
         items = rtorrent.torrent_download_zip_items(profile, target["torrent_hash"], target.get("indexes"))
-        headers = _attachment_headers(f"{str(target['torrent_hash'])[:12]}-files.zip", "application/zip")
-        headers["X-PyTorrent-Download-Mode"] = "temporary-token"
-        return Response(stream_with_context(_stream_torrent_files_zip(profile, items)), headers=headers, direct_passthrough=True)
-
+        return downloads.send_torrent_data_zip(profile, target["torrent_hash"], items)
     if kind == "torrent_file_download":
-        item = rtorrent.export_torrent_file(profile, target["torrent_hash"])
-        return _send_staged_torrent_file(profile, item["path"], item["download_name"], bool(item.get("local")))
-
-    if kind == "torrent_files_zip_download":
-        hashes = [str(item) for item in (target.get("hashes") or []) if str(item).strip()]
-        if not hashes:
-            abort(404)
-        staged_paths = []
-        PYTORRENT_TMP_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = tempfile.NamedTemporaryFile(prefix="pytorrent-torrents-", suffix=".zip", delete=False, dir=str(PYTORRENT_TMP_DIR))
-        tmp.close()
-        try:
-            with zipfile.ZipFile(tmp.name, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
-                used_names = set()
-                for torrent_hash in hashes:
-                    item = rtorrent.export_torrent_file(profile, torrent_hash)
-                    staged_paths.append((item["path"], bool(item.get("local"))))
-                    name = Path(item["download_name"]).name or f"{torrent_hash}.torrent"
-                    base_name = name
-                    counter = 2
-                    while name in used_names:
-                        stem = Path(base_name).stem
-                        name = f"{stem}-{counter}.torrent"
-                        counter += 1
-                    used_names.add(name)
-                    archive.writestr(name, _read_staged_file(profile, item["path"], bool(item.get("local"))))
-            response = send_file(tmp.name, as_attachment=True, download_name="pytorrent-torrents.zip")
-
-            def cleanup():
-                for path, is_local in staged_paths:
-                    _cleanup_staged_file(profile, path, is_local)
-                try:
-                    Path(tmp.name).unlink()
-                except Exception:
-                    pass
-
-            response.call_on_close(cleanup)
-            return response
-        except Exception:
-            for path, is_local in staged_paths:
-                _cleanup_staged_file(profile, path, is_local)
-            try:
-                Path(tmp.name).unlink()
-            except Exception:
-                pass
-            raise
-
+        return downloads.send_exported_torrent(profile, target["torrent_hash"])
+    if kind == "torrent_files_zip_download" and target.get("hashes"):
+        return downloads.send_exported_torrents_zip(profile, target["hashes"])
     abort(404)
 
 

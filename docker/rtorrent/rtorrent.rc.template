@@ -29,8 +29,8 @@ system.umask.set = 002
 ratio.max.set = -1
 network.xmlrpc.size_limit.set = 33554432
 
-schedule2 = watch_directory,5,5,load.start=__WATCH_DIR__/*.torrent
-schedule2 = low_diskspace,5,60,close_low_diskspace=100M
+schedule = watch_directory,5,5,load.start=__WATCH_DIR__/*.torrent
+schedule = low_diskspace,5,60,close_low_diskspace=100M
 
 log.open_file = "rtorrent", __LOG_DIR__/rtorrent.log
 log.add_output = "info", "rtorrent"

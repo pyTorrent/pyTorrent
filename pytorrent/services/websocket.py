@@ -1,7 +1,8 @@
 from __future__ import annotations
+import json
+import logging
 import threading
 import time
-import json
 from flask import request
 from flask_socketio import emit, join_room, leave_room, disconnect
 from .preferences import active_profile, get_profile
@@ -9,7 +10,10 @@ from ..db import default_user_id
 from .torrent_cache import torrent_cache
 from .torrent_summary import cached_summary
 from .frontend_assets import static_hash
-from . import rtorrent, smart_queue, traffic_history, automation_rules, torrent_stats, auth, speed_peaks, poller_control, download_planner, profile_speed_limits, connection_diagnostics, prometheus_metrics, profile_status_cache
+from . import rtorrent, smart_queue, traffic_history, torrent_stats, auth, speed_peaks, poller_control, download_planner, profile_speed_limits, connection_diagnostics, prometheus_metrics, profile_status_cache
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 def _profile_room(profile_id: int) -> str:
@@ -53,6 +57,21 @@ def emit_profile_event(socketio, event: str, payload: dict, profile_id: int) -> 
     socketio.emit(event, scoped_payload, to=_profile_room(profile_id))
 
 
+def _payload_size(payload) -> int:
+    """Estimate how much is sent. Long lists are sampled, because encoding them twice is what makes a poll slow."""
+    if not isinstance(payload, dict):
+        return len(json.dumps(payload, default=str))
+    size = 2
+    for key, value in payload.items():
+        size += len(key) + 6
+        if isinstance(value, list) and len(value) > 50:
+            sample = value[::max(1, len(value) // 25)]
+            size += len(json.dumps(sample, default=str)) * len(value) // len(sample)
+        else:
+            size += len(json.dumps(value, default=str))
+    return size
+
+
 def _emit_profile(socketio, event: str, payload: dict, profile_id: int) -> None:
     emit_profile_event(socketio, event, payload, profile_id)
 
@@ -66,7 +85,7 @@ def _rtorrent_transport_unavailable(error) -> bool:
     return bool(error) and rtorrent.is_rtorrent_unavailable_error(error)
 
 
-_speed_limits_applied: dict[int, tuple[int, int]] = {}
+_speed_limits_applied: dict[int, tuple] = {}
 
 def invalidate_profile_poller_runtime(profile_id: int) -> int:
     """Drop endpoint-specific poller markers for one profile."""
@@ -109,16 +128,18 @@ def _unregister_profile_socket() -> None:
         poller_control.set_connected_clients(profile_id, _profile_socket_counts[profile_id])
 
 
-def _apply_configured_speed_limits(profile: dict, *, force: bool = False) -> None:
+def _apply_configured_speed_limits(profile: dict) -> None:
+    """Send the saved limits of a profile to rTorrent once per change and after each rTorrent outage."""
     profile_id = int(profile.get("id") or 0)
     limits = profile_speed_limits.get_limits(profile_id)
     if not limits.get("configured"):
         return
-    key = (int(limits.get("down") or 0), int(limits.get("up") or 0))
-    if not force and _speed_limits_applied.get(profile_id) == key:
+    # A direction limited by the Download Planner belongs to the planner until its plan ends.
+    planned = download_planner.planner_limited(profile_id)
+    key = tuple(None if name in planned else int(limits.get(name) or 0) for name in ("down", "up"))
+    if _speed_limits_applied.get(profile_id) == key:
         return
-    # Note: Persisted per-profile limits are applied by the backend poller, not only after browser profile selection.
-    rtorrent.set_limits(profile, limits.get("down"), limits.get("up"))
+    rtorrent.set_limits(profile, *key)
     _speed_limits_applied[profile_id] = key
 
 
@@ -134,9 +155,9 @@ def _run_queue_profile_tasks(socketio, profile: dict, profile_id: int, settings:
             queue_snapshot = torrent_cache.snapshot(profile_id) if torrent_cache.age_seconds(profile_id) is not None else None
             # Note: Automatic Smart Queue reuses the poller's snapshot to avoid an extra full d.multicall2 every queue tick.
             result = smart_queue.check(profile, user_id=profile_user_id, force=False, cleanup_disabled=bool(settings.get("run_smart_queue_cleanup_while_disabled")), torrents_snapshot=queue_snapshot)
-            if result.get("enabled"):
+            if result.get("enabled") and not result.get("cooldown_skipped") and not result.get("planner_paused"):
                 _emit_profile(socketio, "smart_queue_update", result, profile_id)
-                if result.get("stopped") or result.get("started") or result.get("start_requested") or result.get("paused") or result.get("resumed"):
+                if result.get("stopped") or result.get("started"):
                     queue_diff = torrent_cache.refresh(profile)
                     if queue_diff.get("ok"):
                         payload = {**queue_diff, "summary": cached_summary(profile_id, torrent_cache.snapshot(profile_id), force=True)}
@@ -149,7 +170,6 @@ def _run_queue_profile_tasks(socketio, profile: dict, profile_id: int, settings:
 
 def _run_slow_profile_tasks(socketio, profile: dict, profile_id: int, settings: dict | None = None) -> None:
     state = poller_control.state_for(profile_id)
-    profile_user_id = int(profile.get("user_id") or default_user_id())
     try:
         # Note: Slow background features cannot succeed without SCGI, so defer them after a confirmed transport failure and retry on a later cycle.
         if _rtorrent_transport_unavailable(torrent_cache.error(profile_id)):
@@ -188,7 +208,7 @@ def _live_state_from_rows(profile_id: int, rows: list[dict]) -> tuple[bool, dict
     }
 
 
-def _speed_status_from_rows(profile_id: int, rows: list[dict]) -> dict:
+def speed_status_from_rows(profile_id: int, rows: list[dict]) -> dict:
     return _live_state_from_rows(profile_id, rows)[1]
 
 
@@ -240,17 +260,26 @@ def _wait_for_websocket_upgrade(socketio, sid: str, timeout: float = _INITIAL_SN
         socketio.sleep(0.05)
 
 
+def _reads_list_over_http(options) -> bool:
+    """The web interface reads the full list over HTTP, where it is compressed; other clients get it over the socket."""
+    return isinstance(options, dict) and options.get("snapshot") == "http"
+
+
 def _emit_initial_profile_state(socketio, sid: str, profile: dict) -> None:
     profile_id = int(profile.get("id") or 0)
     if not sid or not profile_id:
         return
     _wait_for_websocket_upgrade(socketio, sid)
     # The user may have switched profile or disconnected while the upgrade was pending.
-    if not _socket_profile_matches(sid, profile_id):
-        return
+    if _socket_profile_matches(sid, profile_id):
+        _emit_profile_state(socketio, sid, profile)
+
+
+def _emit_profile_state(socketio, sid: str, profile: dict) -> None:
+    profile_id = int(profile.get("id") or 0)
     rows = torrent_cache.snapshot(profile_id)
     summary = cached_summary(profile_id, rows)
-    speed_status = _speed_status_from_rows(profile_id, rows)
+    speed_status = speed_status_from_rows(profile_id, rows)
     # Note: Metrics reuse values already built for the initial UI snapshot; no additional rTorrent call is made.
     prometheus_metrics.observe_profile(profile)
     prometheus_metrics.observe_torrent_summary(profile, summary)
@@ -312,7 +341,6 @@ def register_socketio_handlers(socketio):
                     if transport_unavailable:
                         # Note: A failed limit RPC already served as this cycle's SCGI probe; timestamp it so recovery backoff is respected.
                         state.last_live_at = now
-                        state.last_fast_at = now
                 rows = torrent_cache.snapshot(pid)
 
                 if run_live and not transport_unavailable:
@@ -320,7 +348,6 @@ def register_socketio_handlers(socketio):
                     live = torrent_cache.refresh_live(profile)
                     rtorrent_call_count += 1
                     state.last_live_at = now
-                    state.last_fast_at = now
                     ok = bool(live.get("ok"))
                     error = str(live.get("error") or "")
                     poller_control.mark_live_poll(state, live_started, ok, error, len(live.get("updated") or []), bool(live.get("requires_full_refresh")))
@@ -336,7 +363,7 @@ def register_socketio_handlers(socketio):
                         payload = _live_patch_payload(pid, live)
                         if payload:
                             changed = changed or bool(updated)
-                            emitted_payload_size += len(json.dumps(payload, default=str))
+                            emitted_payload_size += _payload_size(payload)
                             _emit_profile(socketio, "torrent_live_patch", payload, pid)
                         else:
                             skipped_emissions += 1
@@ -372,7 +399,7 @@ def register_socketio_handlers(socketio):
                             "error": "",
                             "cache_ready": True,
                         }
-                        emitted_payload_size += len(json.dumps(payload, default=str))
+                        emitted_payload_size += _payload_size(payload)
                         _emit_profile(socketio, "torrent_snapshot", payload, pid)
                         speed_status_delivered = True
                     elif diff.get("ok") and (diff["added"] or diff["updated"] or diff["removed"]):
@@ -380,7 +407,7 @@ def register_socketio_handlers(socketio):
                         summary = cached_summary(pid, rows, force=True)
                         prometheus_metrics.observe_torrent_summary(profile, summary)
                         payload = {**diff, "summary": summary, "speed_status": speed_status}
-                        emitted_payload_size += len(json.dumps(payload, default=str))
+                        emitted_payload_size += _payload_size(payload)
                         _emit_profile(socketio, "torrent_patch", payload, pid)
                         speed_status_delivered = True
                     elif diff.get("ok"):
@@ -389,7 +416,7 @@ def register_socketio_handlers(socketio):
                     transport_unavailable = (not ok) and _rtorrent_transport_unavailable(error)
 
                 if live_speed_ready and (not run_system or transport_unavailable) and not speed_status_delivered and speed_status:
-                    emitted_payload_size += len(json.dumps(speed_status, default=str))
+                    emitted_payload_size += _payload_size(speed_status)
                     _emit_profile(socketio, "speed_status", speed_status, pid)
                     speed_status_delivered = True
 
@@ -397,7 +424,7 @@ def register_socketio_handlers(socketio):
                     state.last_system_at = now
                     rows = torrent_cache.snapshot(pid)
                     if speed_status is None:
-                        speed_status = _speed_status_from_rows(pid, rows)
+                        speed_status = speed_status_from_rows(pid, rows)
                         prometheus_metrics.observe_speed_status(profile, speed_status)
                     status = rtorrent.system_status(profile, rows, include_disk=False)
                     rtorrent_call_count += 1
@@ -436,12 +463,9 @@ def register_socketio_handlers(socketio):
                     status = profile_status_cache.store_status(pid, status) or status
                     # Note: The exporter captures this already-built system payload instead of polling on scrape.
                     prometheus_metrics.observe_system_stats(profile, status)
-                    emitted_payload_size += len(json.dumps(status, default=str))
+                    emitted_payload_size += _payload_size(status)
                     _emit_profile(socketio, "system_stats", status, pid)
                     speed_status_delivered = True
-
-                if poller_control.should_tracker_poll(now, settings, state):
-                    state.last_tracker_at = now
 
                 if run_queue and not transport_unavailable:
                     state.last_queue_at = now
@@ -466,10 +490,13 @@ def register_socketio_handlers(socketio):
                 error = _rtorrent_error_text(exc)
                 # Preserve fast speed updates when another task in the same tick fails before system_stats is emitted.
                 if live_speed_ready and speed_status and not speed_status_delivered:
-                    emitted_payload_size += len(json.dumps(speed_status, default=str))
+                    emitted_payload_size += _payload_size(speed_status)
                     _emit_profile(socketio, "speed_status", speed_status, pid)
                     speed_status_delivered = True
 
+            if not ok:
+                # rTorrent may come back as a new process with the limits from its own configuration.
+                _speed_limits_applied.pop(pid, None)
             runtime = poller_control.mark_tick(state, tick_started, active=active, ok=ok, error=error, emitted_payload_size=emitted_payload_size, rtorrent_call_count=rtorrent_call_count, skipped_emissions=skipped_emissions, settings=settings)
             visible_error = poller_control.user_visible_rtorrent_error(state, settings, error)
             if poller_control.should_emit_rtorrent_error(state, settings, error):
@@ -482,67 +509,76 @@ def register_socketio_handlers(socketio):
             with _profile_poll_lock:
                 _profile_poll_running.discard(pid)
 
+    def poll_due_profiles() -> float:
+        """Start the lanes that are due and return the time until the next one."""
+        loop_started = time.monotonic()
+        next_sleep = 10.0
+        for profile in _poller_profiles():
+            if not profile:
+                continue
+            pid = int(profile["id"])
+            settings = poller_control.get_settings(pid)
+            state = poller_control.state_for(pid)
+            now = time.monotonic()
+            live_interval = poller_control.effective_live_interval(settings, state)
+            transport_backoff = (not state.last_ok) and _rtorrent_transport_unavailable(state.last_error)
+            if transport_backoff:
+                # Note: During a confirmed SCGI outage only the live poll acts as the recovery probe; other background lanes stay quiet until it succeeds.
+                next_sleep = min(
+                    next_sleep,
+                    max(poller_control.MIN_POLL_INTERVAL_SECONDS, live_interval - (now - state.last_live_at)),
+                )
+            else:
+                list_interval = poller_control.effective_list_interval(settings, state)
+                next_sleep = min(
+                    next_sleep,
+                    max(poller_control.MIN_POLL_INTERVAL_SECONDS, live_interval - (now - state.last_live_at)),
+                    max(poller_control.MIN_POLL_INTERVAL_SECONDS, list_interval - (now - state.last_list_at)),
+                    max(poller_control.MIN_POLL_INTERVAL_SECONDS, poller_control.effective_system_interval(settings, state) - (now - state.last_system_at)),
+                    max(poller_control.MIN_POLL_INTERVAL_SECONDS, poller_control.effective_slow_interval(settings, state) - (now - state.last_slow_at)),
+                    max(poller_control.MIN_POLL_INTERVAL_SECONDS, poller_control.effective_queue_interval(settings, state) - (now - state.last_queue_at)),
+                )
+
+            run_live = poller_control.should_live_poll(now, settings, state)
+            run_list = False if transport_backoff else poller_control.should_list_poll(now, settings, state)
+            run_system = False if transport_backoff else poller_control.should_system_poll(now, settings, state)
+            run_slow = False if transport_backoff else poller_control.should_slow_poll(now, settings, state)
+            run_queue = False if transport_backoff else poller_control.should_queue_poll(now, settings, state)
+            if not (run_live or run_list or run_system or run_slow or run_queue):
+                continue
+
+            with _profile_poll_lock:
+                if pid in _profile_poll_running:
+                    continue
+                _profile_poll_running.add(pid)
+            try:
+                socketio.start_background_task(
+                    _poll_profile,
+                    dict(profile),
+                    dict(settings),
+                    now,
+                    run_live,
+                    run_list,
+                    run_system,
+                    run_slow,
+                    run_queue,
+                )
+            except Exception:
+                with _profile_poll_lock:
+                    _profile_poll_running.discard(pid)
+                raise
+
+        return max(poller_control.MIN_POLL_INTERVAL_SECONDS, min(10.0, next_sleep - (time.monotonic() - loop_started)))
+
     def poller():
         while True:
-            loop_started = time.monotonic()
-            next_sleep = 10.0
-            for profile in _poller_profiles():
-                if not profile:
-                    continue
-                pid = int(profile["id"])
-                settings = poller_control.get_settings(pid)
-                state = poller_control.state_for(pid)
-                now = time.monotonic()
-                live_interval = poller_control.effective_live_interval(settings, state)
-                transport_backoff = (not state.last_ok) and _rtorrent_transport_unavailable(state.last_error)
-                if transport_backoff:
-                    # Note: During a confirmed SCGI outage only the live poll acts as the recovery probe; other background lanes stay quiet until it succeeds.
-                    next_sleep = min(
-                        next_sleep,
-                        max(poller_control.MIN_POLL_INTERVAL_SECONDS, live_interval - (now - state.last_live_at)),
-                    )
-                else:
-                    list_interval = poller_control.effective_list_interval(settings, state)
-                    next_sleep = min(
-                        next_sleep,
-                        max(poller_control.MIN_POLL_INTERVAL_SECONDS, live_interval - (now - state.last_live_at)),
-                        max(poller_control.MIN_POLL_INTERVAL_SECONDS, list_interval - (now - state.last_list_at)),
-                        max(poller_control.MIN_POLL_INTERVAL_SECONDS, poller_control.effective_system_interval(settings, state) - (now - state.last_system_at)),
-                        max(poller_control.MIN_POLL_INTERVAL_SECONDS, poller_control.effective_slow_interval(settings, state) - (now - state.last_slow_at)),
-                        max(poller_control.MIN_POLL_INTERVAL_SECONDS, poller_control.effective_queue_interval(settings, state) - (now - state.last_queue_at)),
-                    )
-
-                run_live = poller_control.should_live_poll(now, settings, state)
-                run_list = False if transport_backoff else poller_control.should_list_poll(now, settings, state)
-                run_system = False if transport_backoff else poller_control.should_system_poll(now, settings, state)
-                run_slow = False if transport_backoff else poller_control.should_slow_poll(now, settings, state)
-                run_queue = False if transport_backoff else poller_control.should_queue_poll(now, settings, state)
-                if not (run_live or run_list or run_system or run_slow or run_queue):
-                    continue
-
-                with _profile_poll_lock:
-                    if pid in _profile_poll_running:
-                        continue
-                    _profile_poll_running.add(pid)
-                try:
-                    socketio.start_background_task(
-                        _poll_profile,
-                        dict(profile),
-                        dict(settings),
-                        now,
-                        run_live,
-                        run_list,
-                        run_system,
-                        run_slow,
-                        run_queue,
-                    )
-                except Exception:
-                    with _profile_poll_lock:
-                        _profile_poll_running.discard(pid)
-                    raise
-
-            elapsed = time.monotonic() - loop_started
-            socketio.sleep(max(poller_control.MIN_POLL_INTERVAL_SECONDS, min(10.0, next_sleep - elapsed)))
+            try:
+                wait = poll_due_profiles()
+            except Exception:
+                # A locked database or a broken profile row must not end polling for the whole process.
+                LOGGER.exception("Poller pass failed")
+                wait = 5.0
+            socketio.sleep(wait)
 
     def ensure_poller_started():
         global _started
@@ -552,7 +588,7 @@ def register_socketio_handlers(socketio):
                 _started = True
 
     @socketio.on("connect")
-    def handle_connect():
+    def handle_connect(options=None):
         ensure_poller_started()
         if auth.enabled() and not auth.ensure_request_user():
             disconnect()
@@ -561,7 +597,7 @@ def register_socketio_handlers(socketio):
         if profile:
             join_room(_profile_room(profile["id"]))
             _register_profile_socket(int(profile["id"]))
-        emit("connected", {"ok": True, "profile": profile, "static_hash": static_hash()})
+        emit("connected", {"ok": True, "profile": auth.public_profile(profile), "static_hash": static_hash()})
         if not profile:
             emit("profile_required", {"ok": True, "profiles": []})
             return
@@ -570,7 +606,8 @@ def register_socketio_handlers(socketio):
         poller_control.request_immediate_poll(int(profile["id"]))
         # The snapshot can be very large on installations with tens of thousands of torrents.
         # Defer it briefly so Engine.IO can finish its polling -> WebSocket probe first.
-        socketio.start_background_task(_emit_initial_profile_state, socketio, str(request.sid), dict(profile))
+        if not _reads_list_over_http(options):
+            socketio.start_background_task(_emit_initial_profile_state, socketio, str(request.sid), dict(profile))
         emit("poller_settings", {"profile_id": int(profile["id"]), "settings": poller_control.get_settings(int(profile["id"])), "runtime": poller_control.snapshot(int(profile["id"]))})
         emit("download_plan_update", {"profile_id": int(profile["id"]), "settings": download_planner.get_settings(int(profile["id"]))})
 
@@ -602,27 +639,13 @@ def register_socketio_handlers(socketio):
         _register_profile_socket(profile_id)
         # Note: Profile selection must stay responsive with a stopped rTorrent. Return cached state now
         # and let the process-wide poller perform SCGI work asynchronously.
-        rows = torrent_cache.snapshot(profile_id)
-        summary = cached_summary(profile_id, rows, force=True)
-        speed_status = _speed_status_from_rows(profile_id, rows)
-        # Note: Profile switching remains cache-only; metrics reuse the same cached snapshot.
-        prometheus_metrics.observe_profile(profile)
-        prometheus_metrics.observe_torrent_summary(profile, summary)
-        prometheus_metrics.observe_speed_status(profile, speed_status)
-        settings = poller_control.get_settings(profile_id)
-        state = poller_control.state_for(profile_id)
-        visible_error = poller_control.user_visible_rtorrent_error(state, settings, torrent_cache.error(profile_id))
-        emit("torrent_snapshot", {
-            "profile_id": profile_id,
-            "torrents": rows,
-            "summary": summary,
-            "speed_status": speed_status,
-            "error": visible_error,
-            "cache_ready": torrent_cache.age_seconds(profile_id) is not None,
-        })
+        if not _reads_list_over_http(data):
+            _emit_profile_state(socketio, sid, profile)
         poller_control.request_immediate_poll(profile_id)
         emit("poller_settings", {"profile_id": profile_id, "settings": poller_control.get_settings(profile_id), "runtime": poller_control.snapshot(profile_id)})
         emit("download_plan_update", {"profile_id": profile_id, "settings": download_planner.get_settings(profile_id)})
+        # The answer tells the browser that it receives changes from now on, so a list read later misses none.
+        return {"ok": True, "profile_id": profile_id}
 
     # Start browser-independent polling only after all Socket.IO handlers are registered.
     ensure_poller_started()

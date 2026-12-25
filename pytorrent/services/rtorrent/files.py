@@ -50,27 +50,28 @@ def torrent_file_tree(profile: dict, torrent_hash: str) -> dict:
 
 
 
+def _payload_path(location: TorrentLocation, item: dict) -> str:
+    """Return the absolute path of one torrent file."""
+    if not location.data_path:
+        raise ValueError(f"Cannot determine the data path of {location.name or location.hash}")
+    # The data path of a torrent with a directory is that directory, also when it holds one file.
+    return _remote_join(location.data_path, str(item.get("path") or "")) if location.is_multi_file else location.data_path
+
+
+def _location_of(c: ScgiRtorrentClient, torrent_hash: str) -> TorrentLocation:
+    location = torrent_locations(c, [torrent_hash])[str(torrent_hash)]
+    if location is None:
+        raise RuntimeError(f"Could not find info-hash {torrent_hash}")
+    return location
+
+
 def _torrent_file_remote_path(profile: dict, torrent_hash: str, index: int) -> tuple[dict, str]:
-    c = client_for(profile)
     files = torrent_files(profile, torrent_hash)
     selected = next((f for f in files if int(f.get("index", -1)) == int(index)), None)
     if selected is None:
         available = ", ".join(str(f.get("index")) for f in files[:20]) or "none"
         raise ValueError(f"File index {index} not found. Available indexes: {available}")
-
-    base = _remote_clean_path(_torrent_data_path(c, torrent_hash))
-    rel = str(selected.get("path") or "").lstrip("/")
-
-    # Note: rTorrent can report d.base_path as either the payload file or the
-    # containing data directory for a one-file torrent. Keep both existing
-    # layouts working and avoid treating a directory as the media file.
-    if len(files) == 1 and base and rel:
-        base_name = posixpath.basename(base.rstrip("/"))
-        rel_name = posixpath.basename(rel.rstrip("/"))
-        path = base if base_name == rel_name else _remote_join(base, rel)
-    else:
-        path = _remote_join(base, rel)
-    return selected, path
+    return selected, _payload_path(_location_of(client_for(profile), torrent_hash), selected)
 
 
 def download_tmp_dir() -> str:
@@ -99,7 +100,7 @@ def iter_remote_file_chunks(profile: dict, source_path: str, size: int | None = 
     """Stream a remote file in bounded chunks through the rTorrent host."""
     # Note: Transfer jobs can reuse their existing SCGI client and a prior readable-file probe, avoiding redundant round trips during large metadata batches.
     c = client or client_for(profile)
-    clean = _remote_clean_path(source_path)
+    clean = _remote_exact_path(source_path)
     if not readability_checked:
         err = _remote_readability_error(c, clean)
         if err:
@@ -529,23 +530,25 @@ def torrent_download_file_info(profile: dict, torrent_hash: str, index: int) -> 
 def torrent_download_zip_items(profile: dict, torrent_hash: str, indexes: list[int] | None = None) -> list[dict]:
     files = torrent_files(profile, torrent_hash)
     wanted = {int(x) for x in indexes} if indexes else {int(f["index"]) for f in files}
-    items = []
-    for item in files:
-        if int(item.get("index", -1)) not in wanted:
-            continue
-        _, remote_path = _torrent_file_remote_path(profile, torrent_hash, int(item["index"]))
-        err = remote_file_readability_error(profile, remote_path)
-        if err:
-            raise RuntimeError(f"{item.get('path') or item.get('index')}: {err}")
-        items.append({**item, "remote_path": remote_path})
+    c = client_for(profile)
+    location = _location_of(c, torrent_hash)
+    items = [{**item, "remote_path": _payload_path(location, item)} for item in files if int(item["index"]) in wanted]
     if not items:
         raise ValueError("No files selected")
+    script = 'for p in "$@"; do if [ -f "$p" ] && [ -r "$p" ]; then echo 1; else echo 0; fi; done'
+    # Files are checked in batches; one RPC per file made large packs take minutes to start.
+    for offset in range(0, len(items), 64):
+        batch = items[offset:offset + 64]
+        flags = str(_rt_execute_capture_readonly(c, "sh", "-c", script, "pytorrent-readable", *[x["remote_path"] for x in batch]) or "").split()
+        for item, flag in zip(batch, flags):
+            if flag != "1":
+                raise RuntimeError(f"{item.get('path') or item.get('index')}: file is missing or not readable by rTorrent")
     return items
 
 
 def _remote_file_exists(c: ScgiRtorrentClient, source_path: str) -> bool:
     # Note: Export fallback checks candidate .torrent files on the rTorrent host before staging, avoiding stale tied-file paths.
-    clean = _remote_clean_path(source_path)
+    clean = _remote_exact_path(source_path)
     if not clean:
         return False
     script = 'p=$1; [ -f "$p" ] && [ -r "$p" ] && printf OK || true'
@@ -553,58 +556,6 @@ def _remote_file_exists(c: ScgiRtorrentClient, source_path: str) -> bool:
         return str(_rt_execute_capture_readonly(c, "sh", "-c", script, "pytorrent-file-exists", clean) or "").strip() == "OK"
     except Exception:
         return False
-
-
-def _remote_stage_path(c: ScgiRtorrentClient, source_path: str, suffix: str = "") -> str:
-    token = uuid.uuid4().hex
-    safe_suffix = ''.join(ch if ch.isalnum() or ch in '.-_' else '_' for ch in str(suffix or ''))[:80]
-    target = f"{download_tmp_dir().rstrip('/')}/pytorrent-download-{token}{safe_suffix}"
-    script = (
-        'src=$1; dst=$2; '
-        'if [ ! -f "$src" ]; then printf "ERR\tmissing source: %s\n" "$src"; exit 0; fi; '
-        'if [ ! -r "$src" ]; then printf "ERR\tsource is not readable: %s\n" "$src"; exit 0; fi; '
-        'cp -- "$src" "$dst" 2>/tmp/pytorrent-cp-err-$$ || { rc=$?; err=$(cat /tmp/pytorrent-cp-err-$$ 2>/dev/null); rm -f /tmp/pytorrent-cp-err-$$; printf "ERR\t%s\t%s\n" "$rc" "$err"; exit 0; }; '
-        'rm -f /tmp/pytorrent-cp-err-$$; chmod 0644 "$dst" 2>/dev/null || true; printf "OK\t%s\n" "$dst"'
-    )
-    clean_source = _remote_clean_path(source_path)
-    output = str(_rt_execute(c, "execute.capture", "sh", "-c", script, "pytorrent-stage-file", clean_source, target) or "").strip()
-    parts = (output.splitlines()[0] if output else "").split("\t", 2)
-    if len(parts) >= 2 and parts[0] == "OK":
-        return parts[1]
-    detail = parts[2] if len(parts) > 2 else (parts[1] if len(parts) > 1 else output)
-    raise RuntimeError(detail or "Cannot stage file through rTorrent")
-
-
-def _remote_stage_zip(c: ScgiRtorrentClient, files: list[dict], suffix: str = ".zip") -> str:
-    if not files:
-        raise ValueError("No files selected")
-    token = uuid.uuid4().hex
-    tmp_base = download_tmp_dir().rstrip("/")
-    list_path = f"{tmp_base}/pytorrent-zip-list-{token}.txt"
-    zip_path = f"{tmp_base}/pytorrent-download-{token}{suffix}"
-    lines = []
-    for item in files:
-        src = str(item.get("remote_path") or "")
-        arc = str(item.get("path") or LocalPath(src).name).lstrip("/") or LocalPath(src).name
-        lines.append(src.replace("\t", " ") + "\t" + arc.replace("\t", " "))
-    list_data = "\n".join(lines)
-    script = (
-        'list=$1; zip=$2; data=$3; umask 022; printf "%s\n" "$data" > "$list"; '
-        'rm -f "$zip"; tmpdir=$(mktemp -d /tmp/pytorrent-zip-XXXXXX) || exit 3; '
-        'rc=0; while IFS=$(printf "\\t") read -r src arc; do '
-        '[ -n "$src" ] || continue; '
-        'if [ ! -f "$src" ]; then echo "missing source: $src" >&2; rc=4; break; fi; '
-        'case "$arc" in /*|../*|*/../*) echo "unsafe zip path: $arc" >&2; rc=5; break;; esac; '
-        'dir=${arc%/*}; if [ "$dir" != "$arc" ]; then mkdir -p "$tmpdir/$dir" || { rc=$?; break; }; fi; cp -- "$src" "$tmpdir/$arc" || { rc=$?; break; }; '
-        'done; if [ $rc -eq 0 ]; then (cd "$tmpdir" && zip -qr "$zip" .) || rc=$?; fi; '
-        'rm -rf "$tmpdir" "$list"; '
-        'if [ $rc -eq 0 ] && [ -f "$zip" ]; then chmod 0644 "$zip" 2>/dev/null || true; printf "OK\t%s\n" "$zip"; else printf "ERR\t%s\n" "$rc"; fi'
-    )
-    output = str(_rt_execute(c, "execute.capture", "sh", "-c", script, "pytorrent-stage-zip", list_path, zip_path, list_data) or "").strip()
-    parts = (output.splitlines()[0] if output else "").split("\t", 1)
-    if len(parts) == 2 and parts[0] == "OK":
-        return parts[1]
-    raise RuntimeError(output or "Cannot create ZIP through rTorrent")
 
 
 def _remote_remove_staged(profile: dict, path: str) -> None:
@@ -616,28 +567,6 @@ def _remote_remove_staged(profile: dict, path: str) -> None:
         _rt_execute(client_for(profile), "execute.throw", "rm", "-f", clean)
     except Exception:
         pass
-
-
-def torrent_staged_file_path(profile: dict, torrent_hash: str, index: int) -> dict:
-    c = client_for(profile)
-    selected, remote_path = _torrent_file_remote_path(profile, torrent_hash, index)
-    suffix = LocalPath(str(selected.get("path") or "file")).suffix
-    staged = _remote_stage_path(c, remote_path, suffix)
-    return {**selected, "remote_path": remote_path, "staged_path": staged, "download_name": LocalPath(str(selected.get("path") or staged)).name}
-
-
-def torrent_staged_zip_path(profile: dict, torrent_hash: str, indexes: list[int] | None = None) -> dict:
-    c = client_for(profile)
-    files = torrent_files(profile, torrent_hash)
-    wanted = {int(x) for x in indexes} if indexes else {int(f["index"]) for f in files}
-    items = []
-    for item in files:
-        if int(item.get("index", -1)) not in wanted:
-            continue
-        _, remote_path = _torrent_file_remote_path(profile, torrent_hash, int(item["index"]))
-        items.append({**item, "remote_path": remote_path})
-    staged = _remote_stage_zip(c, items)
-    return {"staged_path": staged, "count": len(items)}
 
 
 def _torrent_raw_from_method(c: ScgiRtorrentClient, torrent_hash: str) -> bytes | None:
@@ -820,24 +749,35 @@ def export_torrent_file(profile: dict, torrent_hash: str, *, export_context: dic
 def set_file_priorities(profile: dict, torrent_hash: str, files: list[dict]) -> dict:
     """Set rTorrent file priorities for one torrent.
 
-    Note: Keeps the existing /files/priority API behavior and returns per-file errors
-    instead of failing the whole batch on one invalid item.
+    Returns per-file errors instead of failing the whole batch on one invalid item.
     """
     c = client_for(profile)
     updated = []
     errors = []
+    accepted = []
     for item in files or []:
         try:
             index = int(item.get("index"))
             priority = int(item.get("priority"))
-            if priority < 0 or priority > 3:
-                raise ValueError("Priority must be between 0 and 3")
-            target = f"{torrent_hash}:f{index}"
-            c.call("f.priority.set", target, priority)
-            updated.append({"index": index, "priority": priority})
+            if index < 0 or priority < 0 or priority > 2:
+                raise ValueError("Priority must be 0 (off), 1 (normal) or 2 (high)")
+            accepted.append({"index": index, "priority": priority})
         except Exception as exc:
             errors.append({"item": item, "error": str(exc)})
+    calls = [("f.priority.set", f"{torrent_hash}:f{item['index']}", item["priority"]) for item in accepted]
+    if calls:
+        # Without d.update_priorities a running torrent keeps downloading by the old selection.
+        calls.append(("d.update_priorities", torrent_hash))
+        values = c.multicall(calls)
+        for item, value in zip(accepted, values):
+            if isinstance(value, Fault):
+                errors.append({"item": item, "error": value.faultString})
+            else:
+                updated.append(item)
+        if isinstance(values[-1], Fault):
+            errors.append({"item": {"hash": torrent_hash}, "error": values[-1].faultString})
     return {"updated": updated, "errors": errors}
+
 
 def set_folder_priority(profile: dict, torrent_hash: str, folder_path: str, priority: int) -> dict:
     # Note: Folder priority applies the same rTorrent file priority to every descendant path.
@@ -850,38 +790,6 @@ def set_folder_priority(profile: dict, torrent_hash: str, folder_path: str, prio
     if not updates:
         return {"updated": [], "errors": [{"folder": folder_path, "error": "No files matched folder"}]}
     return set_file_priorities(profile, torrent_hash, updates)
-
-
-def torrent_local_file_path(profile: dict, torrent_hash: str, index: int) -> str:
-    c = client_for(profile)
-    files = torrent_files(profile, torrent_hash)
-    selected = next((f for f in files if int(f.get("index", -1)) == int(index)), None)
-    if not selected:
-        raise ValueError("File index not found")
-    base = _remote_clean_path(_torrent_data_path(c, torrent_hash))
-    rel = str(selected.get("path") or "").lstrip("/")
-    if len(files) == 1 and base and not base.endswith("/"):
-        path = base
-    else:
-        path = _remote_join(base, rel)
-    # Note: HTTP file serving is enabled only for local profiles to avoid pretending remote files exist locally.
-    if int(profile.get("is_remote") or 0):
-        raise ValueError("HTTP file download is available only for local rTorrent profiles")
-    local = LocalPath(path).resolve()
-    if not local.exists() or not local.is_file():
-        raise FileNotFoundError(f"Local file is not available: {local}")
-    return str(local)
-
-
-def torrent_local_file_paths(profile: dict, torrent_hash: str, indexes: list[int] | None = None) -> list[dict]:
-    files = torrent_files(profile, torrent_hash)
-    wanted = {int(x) for x in indexes} if indexes else {int(f["index"]) for f in files}
-    out = []
-    for item in files:
-        if int(item.get("index", -1)) not in wanted:
-            continue
-        out.append({**item, "local_path": torrent_local_file_path(profile, torrent_hash, int(item["index"]))})
-    return out
 
 
 __all__ = [

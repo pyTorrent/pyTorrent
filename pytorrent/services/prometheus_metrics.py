@@ -20,6 +20,7 @@ from ..config import (
     METRICS_ENABLE,
     METRICS_INSTANCE,
 )
+from ..utils import process_cpu_percent
 from . import connection_diagnostics, poller_control
 
 _LOCK = threading.RLock()
@@ -84,6 +85,13 @@ def observe_profile(profile: dict | int) -> None:
     """Remember profile labels only when metrics are enabled."""
     if enabled():
         _remember_profile(profile)
+
+
+def clear_profile(profile_id: int) -> None:
+    """Forget a profile that was deleted or got another rTorrent. A later poll adds it again."""
+    with _LOCK:
+        for store in (_PROFILE_META, _SYSTEM_STATS, _SPEED_STATS, _TORRENT_SUMMARIES, _LAST_CAPTURE_EPOCH, _SYSTEM_CAPTURE_EPOCH):
+            store.pop(int(profile_id or 0), None)
 
 
 def _flatten_numeric(value: Any, prefix: str = "") -> dict[str, float]:
@@ -181,19 +189,16 @@ def _number(value: Any) -> str:
 
 class _PrometheusText:
     def __init__(self) -> None:
-        self.lines: list[str] = []
-        self.types: set[str] = set()
+        # The format wants all samples of a metric in one group, also when they come from several profiles.
+        self.groups: dict[str, list[str]] = {}
 
     def gauge(self, name: str, help_text: str, value: Any, labels: dict[str, Any] | None = None) -> None:
         metric = _metric_name(name)
-        if metric not in self.types:
-            self.lines.append(f"# HELP {metric} {help_text}")
-            self.lines.append(f"# TYPE {metric} gauge")
-            self.types.add(metric)
-        self.lines.append(f"{metric}{_labels(**(labels or {}))} {_number(value)}")
+        lines = self.groups.setdefault(metric, [f"# HELP {metric} {help_text}", f"# TYPE {metric} gauge"])
+        lines.append(f"{metric}{_labels(**(labels or {}))} {_number(value)}")
 
     def render(self) -> str:
-        return "\n".join(self.lines) + "\n"
+        return "\n".join(line for lines in self.groups.values() for line in lines) + "\n"
 
 
 def _base_labels(profile_id: int, meta: dict[str, Any]) -> dict[str, Any]:
@@ -331,7 +336,7 @@ def render_metrics() -> str:
         text.gauge("pytorrent_process_uptime_seconds", "pyTorrent process uptime.", max(0.0, time.time() - process.create_time()), labels)
         text.gauge("pytorrent_process_resident_memory_bytes", "pyTorrent resident memory size.", process.memory_info().rss, labels)
         text.gauge("pytorrent_process_threads", "pyTorrent process thread count.", process.num_threads(), labels)
-        text.gauge("pytorrent_process_cpu_percent", "pyTorrent process CPU percent as observed at scrape time.", process.cpu_percent(interval=None), labels)
+        text.gauge("pytorrent_process_cpu_percent", "pyTorrent process CPU percent as observed at scrape time.", process_cpu_percent(), labels)
     except Exception:
         pass
 
@@ -374,7 +379,10 @@ def _basic_allowed() -> bool:
     supplied = request.authorization
     if not supplied or str(supplied.type or "").lower() != "basic":
         return False
-    return hmac.compare_digest(str(supplied.username or ""), METRICS_BASIC_USER) and hmac.compare_digest(str(supplied.password or ""), METRICS_BASIC_PASSWORD)
+    return all([
+        hmac.compare_digest(str(given or "").encode(), wanted.encode())
+        for given, wanted in ((supplied.username, METRICS_BASIC_USER), (supplied.password, METRICS_BASIC_PASSWORD))
+    ])
 
 
 def response() -> Response:

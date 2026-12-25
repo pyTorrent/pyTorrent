@@ -1,22 +1,25 @@
 from __future__ import annotations
 import json
+import logging
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 from ..db import connect, utcnow, default_user_id
 from . import auth
 
+LOGGER = logging.getLogger(__name__)
+
 # Note: Application backups are admin-only because they include users, permissions and all profiles.
 APP_BACKUP_TABLES = [
-    "users", "user_profile_permissions", "user_preferences", "profile_preferences", "rtorrent_profiles",
-    "disk_monitor_preferences", "labels", "ratio_groups", "rss_feeds", "rss_rules",
+    "users", "user_external_identities", "user_profile_permissions", "user_preferences", "profile_preferences", "rtorrent_profiles",
+    "disk_monitor_preferences", "profile_speed_limits", "speed_limit_profiles", "labels", "ratio_groups", "rss_feeds", "rss_rules",
     "smart_queue_settings", "smart_queue_exclusions", "automation_rules",
-    "rtorrent_config_overrides", "poller_settings", "app_settings", "download_plan_settings", "operation_log_settings",
+    "rtorrent_config_overrides", "poller_settings", "app_settings", "download_plan_settings", "operation_log_settings", "alert_targets", "qbt_categories", "qbt_torrents",
 ]
 
 # Note: Profile backups contain profile behavior plus user-specific view preferences for the user creating the backup.
 PROFILE_BACKUP_TABLES = [
-    "rtorrent_profiles", "profile_preferences", "disk_monitor_preferences", "labels", "ratio_groups",
+    "rtorrent_profiles", "profile_preferences", "disk_monitor_preferences", "profile_speed_limits", "labels", "ratio_groups",
     "rss_feeds", "rss_rules", "smart_queue_settings", "smart_queue_exclusions",
     "automation_rules", "rtorrent_config_overrides", "poller_settings", "download_plan_settings", "operation_log_settings",
 ]
@@ -28,6 +31,7 @@ PROFILE_TABLE_SCOPES = {
     "rtorrent_profiles": "profile_id",
     "profile_preferences": "user_profile",
     "disk_monitor_preferences": "profile",
+    "profile_speed_limits": "profile",
     "labels": "profile",
     "ratio_groups": "profile",
     "rss_feeds": "profile",
@@ -45,6 +49,7 @@ PROFILE_TABLE_FILTERS = {
     "rtorrent_profiles": "id=?",
     "profile_preferences": "user_id=? AND profile_id=?",
     "disk_monitor_preferences": "profile_id=?",
+    "profile_speed_limits": "profile_id=?",
     "labels": "profile_id=?",
     "ratio_groups": "profile_id=?",
     "rss_feeds": "profile_id=?",
@@ -66,7 +71,7 @@ DEFAULT_AUTO_BACKUP_SETTINGS = {
 }
 BACKUP_PREVIEW_VALUE_LIMIT = 80
 BACKUP_PREVIEW_ROW_LIMIT = 3
-BACKUP_PREVIEW_SENSITIVE_KEYS = {"password", "password_hash", "token", "token_hash", "api_key", "secret"}
+BACKUP_PREVIEW_SENSITIVE_KEYS = {"password", "password_hash", "token", "token_hash", "api_key", "secret", "url"}
 AUTO_BACKUP_SETTINGS_KEY = "backup:auto"
 _scheduler_started = False
 _scheduler_lock = threading.Lock()
@@ -104,11 +109,9 @@ def _table_columns(conn, table: str) -> set[str]:
 
 
 def _table_rows(conn, table: str, where: str | None = None, params: tuple = ()) -> list[dict]:
-    try:
-        sql = f"SELECT * FROM {table}" + (f" WHERE {where}" if where else "")
-        return [dict(row) for row in conn.execute(sql, params).fetchall()]
-    except Exception:
-        return []
+    # A read error must stop the backup: a table saved as empty would be emptied by a restore.
+    sql = f"SELECT * FROM {table}" + (f" WHERE {where}" if where else "")
+    return [dict(row) for row in conn.execute(sql, params).fetchall()]
 
 
 def _profile_filter_params(table: str, user_id: int, profile_id: int) -> tuple[object, ...]:
@@ -187,10 +190,6 @@ def create_profile_backup(name: str, profile_id: int, user_id: int | None = None
     return _store_backup(user_id, name, "profile", int(profile_id), payload)
 
 
-def create_backup(name: str, user_id: int | None = None, automatic: bool = False) -> dict:
-    return create_app_backup(name, user_id, automatic)
-
-
 def list_backups(user_id: int | None = None, backup_type: str | None = None, profile_id: int | None = None) -> list[dict]:
     user_id = user_id or auth.current_user_id() or default_user_id()
     clauses: list[str] = []
@@ -240,7 +239,11 @@ def payload_for_backup(backup_id: int, user_id: int | None = None, require_write
         row = conn.execute("SELECT id,user_id,COALESCE(backup_type,'app') AS backup_type,profile_id,payload_json FROM app_backups WHERE id=?", (backup_id,)).fetchone()
     if not row or not (_backup_row_writable(row, user_id) if require_write else _backup_row_visible(row, user_id)):
         raise ValueError("Backup not found")
-    return json.loads(row["payload_json"] or "{}")
+    payload = json.loads(row["payload_json"] or "{}")
+    if not _is_admin_user(user_id):
+        for profile in (payload.get("tables") or {}).get("rtorrent_profiles") or []:
+            profile["scgi_url"] = ""
+    return payload
 
 def _backup_type(payload: dict) -> str:
     return str(payload.get("backup_type") or ("profile" if payload.get("source_profile_id") else "app"))
@@ -333,6 +336,8 @@ def restore_app_backup(backup_id: int, user_id: int | None = None) -> dict:
     if _backup_type(payload) != "app":
         raise ValueError("This is not an application backup")
     tables = payload.get("tables") or {}
+    # The way back when the wrong backup was chosen.
+    safety = create_app_backup(f"Before restoring backup {backup_id}", user_id, automatic=True)
     restored = {}
     previous_profile_ids: set[int] = set()
     if "rtorrent_profiles" in tables:
@@ -376,7 +381,7 @@ def restore_app_backup(backup_id: int, user_id: int | None = None) -> dict:
         for profile_id in sorted(previous_profile_ids | set(current_profile_ids)):
             preferences.clear_profile_connection_runtime(profile_id)
         invalidate_poller_profiles_cache()
-    return {"restored": restored, "backup_type": "app"}
+    return {"restored": restored, "backup_type": "app", "safety_backup_id": safety["id"]}
 
 
 def _single_profile_row(rows: list[dict]) -> list[dict]:
@@ -453,6 +458,9 @@ def restore_profile_backup(backup_id: int, target_profile_id: int, user_id: int 
     with connect() as conn:
         conn.execute("PRAGMA foreign_keys = OFF")
         for table in PROFILE_BACKUP_TABLES:
+            # An older backup does not know every table; what it does not know stays as it is.
+            if table not in tables or (table == "rtorrent_profiles" and not tables[table]):
+                continue
             if table == "rtorrent_profiles" and not actor_is_admin:
                 restored[table] = 0
                 continue
@@ -671,7 +679,8 @@ def preview_backup(backup_id: int, user_id: int | None = None) -> dict:
 def prune_old_backups(user_id: int | None = None, retention_days: int = 30, backup_type: str = "app", profile_id: int | None = None) -> int:
     user_id = user_id or auth.current_user_id() or default_user_id()
     cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, int(retention_days)))).isoformat(timespec="seconds")
-    clauses = ["COALESCE(backup_type,'app')=?", "created_at<?"]
+    # Backups made by hand are kept until somebody deletes them.
+    clauses = ["COALESCE(backup_type,'app')=?", "created_at<?", "json_extract(payload_json,'$.automatic')=1"]
     params: list[object] = [backup_type, cutoff]
     if backup_type == "profile":
         clauses.append("profile_id=?")
@@ -771,12 +780,13 @@ def start_scheduler() -> None:
                 with connect() as conn:
                     rows = conn.execute("SELECT id FROM users WHERE is_active=1 AND role='admin'").fetchall()
                 user_ids = [int(row["id"]) for row in rows] or [default_user_id()]
-                for uid in user_ids:
-                    maybe_create_automatic_backup(uid, "app")
-                for uid, pid in _profile_schedule_keys():
-                    maybe_create_automatic_backup(uid, "profile", pid)
+                for uid, backup_type, pid in [(uid, "app", None) for uid in user_ids] + [(uid, "profile", pid) for uid, pid in _profile_schedule_keys()]:
+                    try:
+                        maybe_create_automatic_backup(uid, backup_type, pid)
+                    except Exception:
+                        LOGGER.exception("Automatic %s backup failed (user %s, profile %s)", backup_type, uid, pid)
             except Exception:
-                pass
+                LOGGER.exception("Backup scheduler failed")
             time.sleep(300)
 
     threading.Thread(target=loop, daemon=True, name="pytorrent-backup-scheduler").start()

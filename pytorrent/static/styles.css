@@ -6,6 +6,8 @@
   --ui-scaled-viewport-height: 100dvh;
   --topbar: calc(50px * var(--ui-scale));
   --statusbar: calc(34px * var(--ui-scale));
+  --traffic-down: #2f63c7;
+  --traffic-up: #209638;
   --mobile-filterbar-height: 132px;
   --sidebar: calc(270px * var(--ui-scale));
   /* Note: Status progress defaults to one framework-independent dark-to-green palette; Appearance can opt into theme-provided tokens. */
@@ -73,8 +75,7 @@ html[data-theme-status-accents="on"] {
 }
 
 html[data-theme-status-accents="on"] .badge.text-bg-success,
-html[data-theme-status-accents="on"] .badge.bg-success,
-html[data-theme-status-accents="on"] .badge.badge-success {
+html[data-theme-status-accents="on"] .badge.bg-success {
   color: var(--status-success-badge-color) !important;
   background: var(--status-success-badge-bg) !important;
 }
@@ -1282,11 +1283,17 @@ body.resizing-details {
   background: var(--bs-secondary-bg);
 }
 
+.ctx-menu button>i,
+.sidebar .filter i {
+  width: 1.25em;
+  text-align: center;
+}
+
 .ctx-menu .danger {
   color: var(--bs-danger);
 }
 
-.ctx-menu hr {
+html .ctx-menu.ctx-menu hr {
   margin: 0.25rem 0;
   border-color: var(--bs-border-color);
 }
@@ -2556,19 +2563,6 @@ body.mobile-mode .main-grid {
   }
 }
 
-.mobile-sort-row {
-  display: flex;
-  margin-top: 0.4rem;
-  justify-content: flex-end;
-  gap: 0.5rem;
-}
-
-.mobile-sort-row .btn {
-  width: 100%;
-  justify-content: center;
-  pointer-events: auto;
-}
-
 .view-preferences-note {
   align-items: center;
   display: flex;
@@ -2784,18 +2778,63 @@ body.mobile-mode .mobile-card {
   box-shadow: 0 0.5rem 1.75rem rgba(15, 23, 42, 0.08);
 }
 
-.history-title {
+[data-traffic-colors="blue-orange"] {
+  --traffic-down: #3b82d6;
+  --traffic-up: #d9772b;
+}
+
+[data-traffic-colors="violet-teal"] {
+  --traffic-down: #8a5cd6;
+  --traffic-up: #1a9e8f;
+}
+
+.traffic-style {
+  display: flex;
+  gap: 0.5rem;
+  margin-inline-start: auto;
+}
+
+.traffic-style .form-select {
+  width: 7rem;
+}
+
+.traffic-style .form-select:last-child {
+  width: 10rem;
+}
+
+.traffic-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1.25rem;
   margin-bottom: 0.55rem;
-  color: var(--bs-body-color);
-  font-size: 0.9rem;
-  font-weight: 700;
-  letter-spacing: 0.01em;
+}
+
+.traffic-legend small {
+  color: var(--bs-secondary-color);
+}
+
+.traffic-key {
+  display: inline-block;
+  width: 0.75rem;
+  height: 0.25rem;
+  margin-inline-end: 0.4rem;
+  vertical-align: middle;
+  border-radius: 2px;
+}
+
+.traffic-key-down {
+  background: var(--traffic-down);
+}
+
+.traffic-key-up {
+  background: var(--traffic-up);
 }
 
 .traffic-chart {
   display: block;
   width: 100%;
-  height: 420px;
+  height: 360px;
+  touch-action: pan-y;
   max-width: 100%;
   background: var(--bs-secondary-bg);
   border: 0;
@@ -2853,7 +2892,7 @@ body.mobile-mode .mobile-card {
   }
 
   .traffic-chart {
-    height: 320px;
+    height: 260px;
   }
 
   .statusbar {
@@ -4026,20 +4065,6 @@ body.mobile-mode .mobile-filter-bar {
 
 .tracker-actions {
   flex-wrap: nowrap;
-}
-
-/* Note: Tracker removal uses the same compact labeled danger action in every framework/theme without increasing row height. */
-.tracker-delete {
-  align-items: center;
-  display: inline-flex;
-  gap: 0.28rem;
-  height: 1.35rem;
-  min-height: 1.35rem;
-  justify-content: center;
-  line-height: 1;
-  padding: 0 0.38rem;
-  width: auto;
-  white-space: nowrap;
 }
 
 .tracker-toolbar {
@@ -8553,20 +8578,6 @@ body.compact-torrent-list .mobile-progress .torrent-progress {
 }
 
 /* Note: Mobile sort uses Font Awesome icons instead of text arrows to avoid broken glyph spacing. */
-.mobile-sort-cycle-label {
-  align-items: center;
-  display: inline-flex;
-  gap: 0.45rem;
-  justify-content: center;
-  min-width: 0;
-}
-
-.mobile-sort-cycle-label i {
-  flex: 0 0 auto;
-  line-height: 1;
-  width: 1rem;
-}
-
 .diagnostic-separator,
 .modal-meta-separator {
   color: var(--bs-secondary-color);
@@ -10385,4 +10396,424 @@ html[data-ui-framework="pytorrent"] .speed-limit-presets .btn {
 
 .profile-read-only .permission-write-blocked {
   pointer-events: auto
+}
+
+/* What rTorrent is doing while it does not answer. The extra row exists only then. */
+.app-shell.has-rtorrent-activity {
+  grid-template-rows: var(--topbar) auto 1fr var(--statusbar);
+}
+
+.rtorrent-activity {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  min-width: 0;
+  padding: 0.45rem 0.8rem;
+  border-bottom: 1px solid var(--bs-border-color);
+  background: var(--bs-tertiary-bg);
+  font-size: 0.85rem;
+}
+
+.rtorrent-activity>i {
+  color: #f59e0b;
+}
+
+.rtorrent-activity.is-problem>i {
+  color: var(--bs-danger);
+}
+
+.rtorrent-activity.is-done>i {
+  color: var(--bs-success);
+}
+
+.rtorrent-activity-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.rtorrent-activity-text small {
+  display: block;
+  color: var(--bs-secondary-color);
+}
+
+.rtorrent-activity-progress {
+  height: 4px;
+  margin-top: 0.3rem;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--bs-secondary-bg);
+}
+
+.rtorrent-activity-progress span {
+  display: block;
+  height: 100%;
+  background: #f59e0b;
+  transition: width 0.6s linear;
+}
+
+.rt-tuning-checks,
+.rt-tuning-presets {
+  display: grid;
+  gap: 0.5rem;
+  margin-bottom: 0.75rem;
+}
+
+.rt-tuning-check,
+.torrent-problem {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.7rem;
+  min-width: 0;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--bs-border-color);
+  border-radius: var(--pytorrent-native-surface-radius, 0.75rem);
+  background: var(--bs-body-bg);
+}
+
+.rt-tuning-check>i {
+  color: var(--bs-info);
+}
+
+.rt-tuning-check.is-ok>i {
+  color: var(--bs-success);
+}
+
+.rt-tuning-check.is-warning>i {
+  color: var(--bs-warning);
+}
+
+.rt-tuning-check.is-danger>i {
+  color: var(--bs-danger);
+}
+
+.rt-tuning-check>i,
+.torrent-problem>i {
+  margin-top: 0.2rem;
+}
+
+.rt-tuning-check>div,
+.torrent-problem>div:nth-child(2) {
+  flex: 1;
+  min-width: 0;
+}
+
+.rt-tuning-check span,
+.torrent-problem>div:nth-child(2)>span:not(.badge),
+.torrent-problem code,
+.torrent-problem small {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.torrent-problem small {
+  color: var(--bs-secondary-color);
+}
+
+.rt-tuning-check pre {
+  margin: 0.4rem 0 0;
+  padding: 0.4rem 0.6rem;
+  border-radius: 0.4rem;
+  background: var(--bs-tertiary-bg);
+  white-space: pre-wrap;
+}
+
+.rt-tuning-preset {
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--bs-border-color);
+  border-radius: var(--pytorrent-native-surface-radius, 0.75rem);
+}
+
+.rt-tuning-preset.is-recommended {
+  border-color: var(--bs-success);
+}
+
+.rt-tuning-preset>summary {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  cursor: pointer;
+}
+
+.rt-tuning-preset>summary>span:nth-of-type(1) {
+  flex: 1;
+}
+
+.rt-tuning-preset>summary small {
+  display: block;
+  color: var(--bs-secondary-color);
+}
+
+.rt-tuning-preset[open]>summary {
+  margin-bottom: 0.6rem;
+}
+
+.torrent-problem {
+  margin-bottom: 0.5rem;
+}
+
+.torrent-problem.is-off {
+  opacity: 0.65;
+}
+
+.torrent-problem-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.alert-target-form {
+  display: grid;
+  gap: 0.75rem;
+  margin-top: 1rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--bs-border-color);
+}
+
+.alert-target-grid,
+.alert-target-events {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 0.5rem 0.75rem;
+}
+
+@media (max-width: 640px) {
+  .torrent-problem {
+    flex-wrap: wrap;
+  }
+}
+
+.search.search-unfinished {
+  border-color: var(--bs-warning);
+}
+
+.search-help-btn {
+  flex: 0 0 auto;
+}
+
+.quick-search-modal .modal-content {
+  gap: 0.4rem;
+  padding: 0.6rem;
+}
+
+.quick-search-list {
+  max-height: min(60vh, 520px);
+  overflow-y: auto;
+}
+
+.quick-search-item {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  width: 100%;
+  padding: 0.4rem 0.6rem;
+  border: 0;
+  border-radius: var(--pytorrent-menu-item-radius, 0.4rem);
+  background: transparent;
+  color: var(--bs-body-color);
+  text-align: left;
+}
+
+.quick-search-item:hover,
+.quick-search-item.active {
+  background: var(--bs-secondary-bg);
+}
+
+.quick-search-item>i {
+  width: 1.25em;
+  text-align: center;
+}
+
+.quick-search-item>span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quick-search-item small,
+.quick-search-empty {
+  color: var(--bs-secondary-color);
+  white-space: nowrap;
+}
+
+.quick-search-group {
+  width: 4rem;
+  text-align: right;
+}
+
+.quick-search-empty {
+  padding: 0.6rem;
+}
+
+.keyboard-help td:first-child {
+  width: 38%;
+}
+
+.remove-summary-list {
+  display: grid;
+  gap: 0.2rem;
+  margin-bottom: 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+.remove-summary-list>div {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.remove-summary-list span {
+  flex: 1;
+  min-width: 0;
+}
+
+.remove-summary-list small {
+  color: var(--bs-secondary-color);
+}
+
+@media (pointer: coarse) {
+  .mobile-card {
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+}
+
+.footer-toggle {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .statusbar {
+    padding-inline-end: 0;
+  }
+
+  .statusbar-scroll {
+    scrollbar-width: none;
+  }
+
+  .statusbar-scroll::-webkit-scrollbar {
+    display: none;
+  }
+
+  .footer-toggle {
+    align-self: stretch;
+    display: block;
+    flex: 0 0 auto;
+    min-width: 44px;
+    border: 0;
+    background: transparent;
+    color: var(--bs-secondary-color);
+  }
+
+  .status-docs-label {
+    display: none;
+  }
+
+  .app-shell.footer-open {
+    --statusbar: auto;
+  }
+
+  .footer-open .statusbar {
+    align-items: flex-start;
+    max-height: 45dvh;
+    padding-block: 0.4rem;
+    overflow-y: auto;
+  }
+
+  .footer-open .statusbar-scroll {
+    flex-wrap: wrap;
+    gap: 0.45rem 0.9rem;
+    overflow: visible;
+  }
+
+  .footer-open .statusbar-scroll.footer-separators-enabled>[data-footer-item]::before {
+    display: none;
+  }
+
+  .footer-open .status-docs,
+  .footer-open .footer-toggle {
+    align-self: flex-start;
+    min-height: 28px;
+  }
+}
+
+/* The short line on a phone keeps the numbers; the chart and the API link are one tap away. */
+@media (max-width: 600px) {
+  .app-shell:not(.footer-open) .statusbar .system-usage-chart-toggle,
+  .app-shell:not(.footer-open) .statusbar .status-docs {
+    display: none;
+  }
+
+  .app-shell:not(.footer-open) .statusbar .disk-meter {
+    width: 44px;
+    min-width: 44px;
+  }
+
+  .app-shell:not(.footer-open) .statusbar-scroll {
+    mask-image: linear-gradient(to right, #000 calc(100% - 1.5rem), transparent);
+  }
+}
+
+/* Smart Queue: the live list of who runs, who is next and why the others wait. */
+.smart-queue-lists {
+  display: grid;
+  gap: 0.9rem;
+  margin-top: 0.85rem;
+}
+
+.smart-queue-title {
+  display: flex;
+  gap: 0.45rem;
+  align-items: baseline;
+  margin-bottom: 0.4rem;
+  font-weight: 700;
+}
+
+.smart-queue-title small {
+  color: var(--bs-secondary-color);
+  font-weight: 400;
+}
+
+.smart-queue-rows {
+  border: 1px solid var(--bs-border-color);
+  border-radius: var(--pytorrent-inset-radius, 0.65rem);
+  overflow: hidden;
+}
+
+.smart-queue-row {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  padding: 0.45rem 0.7rem;
+}
+
+.smart-queue-row+.smart-queue-row {
+  border-top: 1px solid var(--bs-border-color);
+}
+
+.smart-queue-row>div {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.smart-queue-row b,
+.smart-queue-row small {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.smart-queue-row small {
+  color: var(--bs-secondary-color);
+}
+
+.smart-queue-position {
+  flex: 0 0 2ch;
+  color: var(--bs-secondary-color);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.smart-queue-row .btn {
+  flex: 0 0 auto;
 }

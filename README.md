@@ -50,11 +50,16 @@ Full installer documentation: [`scripts/INSTALL.md`](scripts/INSTALL.md).
 - Live torrent table with WebSocket updates and patch-based refreshes.
 - Multiple rTorrent profiles, including local and remote hosts.
 - Profile-level permissions, user management and API tokens.
+- Search filters such as `label:linux size:>10gb ratio:<1 -debian`, quick search with Ctrl+K and full keyboard control (press `?` for the list).
 - Bulk torrent actions: start, pause, stop, resume, recheck, remove and move.
 - Background move/remove jobs with operation history.
 - Smart Queue with recent job status and expandable history.
 - Download Planner with quiet hours, speed limits, CPU/disk protection and dry-run mode.
 - Adaptive Poller with configurable intervals and diagnostics.
+- Suggested rTorrent configurations for fast lines, thousands of torrents and small machines, with a check of the machine.
+- Problems view: tracker and disk errors of all torrents grouped by reason.
+- Alerts to a webhook, Discord, ntfy, Gotify or Telegram.
+- Works as a download client of Sonarr, Radarr and other programs made for qBittorrent.
 - RSS tools, automation rules and cleanup helpers.
 - Torrent details: general data, files, peers, trackers and logs.
 - Peer GeoIP lookup with MaxMind GeoLite2 database support.
@@ -282,6 +287,8 @@ PYTORRENT_AUTH_ENABLE=true
 PYTORRENT_AUTH_PROVIDER=local
 ```
 
+The first `admin` account gets the password from `PYTORRENT_ADMIN_PASSWORD`. When it is empty, pyTorrent generates a random password and writes it to `initial_admin_password.txt` in the data directory; change it after the first login and delete the file. After several wrong passwords the login of that user is blocked for a while. A password change ends all other sessions of the user.
+
 Reset a local user's password:
 
 ```bash
@@ -340,6 +347,8 @@ PYTORRENT_AUTH_PROXY_AUTO_CREATE=false
 Authelia uses `Remote-User` as the external identifier; `Remote-Email` and `Remote-Name` are optional. Existing Tinyauth installations keep their current settings. The generic `proxy` mode continues using `PYTORRENT_AUTH_PROXY_USER_HEADER` (default `Remote-User`).
 
 `PYTORRENT_AUTH_PROXY_AUTO_CREATE` controls whether a new identity gets a local account. New accounts inherit the configured default role and profile permissions. For automatically created accounts, the configured defaults are re-applied on subsequent logins, preserving the earlier pyTorrent behavior; disable auto-creation before customizing their roles and permissions in Tools -> Users. An existing account created manually in external-auth mode (without a local password or other provider binding) can be claimed by a matching verified username. Otherwise identities are matched by `(provider, subject)` rather than only by username. When two different identities share a username, pyTorrent assigns a distinct username to the new account instead of granting the earlier account's permissions.
+
+Set `PYTORRENT_AUTH_PROXY_TRUSTED_IPS` to the addresses of the reverse proxy (comma-separated IP/CIDR). Login headers from other addresses are then ignored. Without this setting anybody who can reach the pyTorrent port directly can log in by sending the header, and pyTorrent writes a warning at start.
 
 To explicitly associate an existing account with a second authentication provider, verify the usernames match in both identity services, then temporarily set `PYTORRENT_AUTH_PROXY_LINK_EXISTING_USERS=true` before the first login using the new provider. After the intended accounts have logged in, set it back to `false` and restart pyTorrent. The associations remain in `user_external_identities`, preserving existing profile permissions and API tokens. Do not enable username-based linking if users can choose their usernames or accounts are not equivalent across providers. The migration automatically imports existing Tinyauth identities without changing their user IDs.
 
@@ -478,7 +487,7 @@ The API includes profile management, torrent actions, preferences, port checks, 
 Common environment variables:
 
 ```env
-PYTORRENT_SECRET_KEY=change-me
+PYTORRENT_SECRET_KEY=
 PYTORRENT_DB_PATH=data/pytorrent.sqlite3
 PYTORRENT_HOST=0.0.0.0
 PYTORRENT_PORT=8090
@@ -510,6 +519,38 @@ PYTORRENT_DB_VACUUM_MIN_FREE_RATIO=0.25
 
 See `.env.example` for the full list.
 
+## Suggested rTorrent configurations
+
+**Tools > rTorrent config** starts with a check of the machine that rTorrent runs on (limit of open files, memory, kernel buffers, type and free space of the disks, an SCGI port open to the network) and four configurations: balanced, high transfer speed, thousands of torrents, and small machine. The values are fitted to the machine. "Fill in the form" only fills in the settings below, so you can review them before saving. The limits of open files and sockets are suggested only when the process may open at least 4096 files; raise the limit first with `LimitNOFILE=65536` in the rTorrent service.
+
+The session save interval can also be set there, without a restart. rTorrent forgets it when it restarts, so keep "Apply saved changes" enabled.
+
+## Alerts
+
+**Tools > Alerts** sends messages of a profile to a webhook, Discord, ntfy, Gotify or Telegram when a torrent finishes or fails, rTorrent stops answering for more than 3 minutes or answers again, a job fails, or the planner stops downloads because the disk is almost full. Several events within a few seconds are one message, and a failed delivery is repeated three times.
+
+Addresses and tokens are stored in the pyTorrent database and in application backups, and are never shown again in the browser. Only users with write access to the profile see the targets. Addresses in the local network are blocked unless `PYTORRENT_ALERTS_ALLOW_PRIVATE=true` is set. A webhook with a signing key gets the header `X-PyTorrent-Signature: sha256=<HMAC of the body>`.
+
+## Sonarr, Radarr and other programs
+
+pyTorrent offers the Web API of qBittorrent (version 4.6), so programs made for qBittorrent can use it directly. Add a download client of the type **qBittorrent**; **Tools > Sonarr / Radarr** shows the values for the selected profile:
+
+| Field | Value |
+| --- | --- |
+| Host, Port, Use SSL | the address of pyTorrent |
+| URL Base | `qbt/<profile id>`, or empty for the default profile |
+| Username, Password | a pyTorrent login with write access to the profile. An API token also works as the password, with any username |
+| API Key (newer versions) | an API token instead of username and password |
+| Category | one for each program, for example `tv-sonarr` |
+
+With an external authentication provider there are no local passwords, so use an API token. A reverse proxy with its own login page must let `/qbt/` and `/api/v2/` through without that page, or the program must connect to the port of pyTorrent directly. These paths always require a pyTorrent login or token when authentication is enabled.
+
+- The category is the first label of a torrent, other labels are tags. A category can have its own directory (`createCategory` with `savePath`); without one the default directory of the profile is used.
+- Seed ratio and seed time set in the program are kept by pyTorrent. It stops the torrent at the limit, checked every minute, and the program then removes it. A torrent that was stopped by a ratio group also counts as finished.
+- When rTorrent is slow or restarting, an added torrent waits in the job queue and is listed as queued. When the torrent list is unknown, the API answers with an error instead of an empty list.
+- "First" priority sets the rTorrent priority to high, which Smart Queue starts first. "Force start" also excludes the torrent from Smart Queue.
+- rTorrent has no sequential download, so this option is ignored. Options that change the running qBittorrent program are not offered.
+
 ## Troubleshooting
 
 ### Service does not start
@@ -526,6 +567,18 @@ Check that rTorrent exposes SCGI locally and that the pyTorrent profile uses the
 ```text
 scgi://127.0.0.1:5000/RPC2
 ```
+
+### rTorrent does not answer for minutes
+
+While rTorrent is silent, a bar under the toolbar tells what it is doing (starting, saving its session, waiting for the disk, busy, suspended, not running or hung), how far it is, and which jobs wait for it. The details need rTorrent on the same machine as pyTorrent. Outages longer than a minute are kept in the operation log. The last known torrent list stays visible and waiting jobs run by themselves afterwards.
+
+With tens of thousands of torrents on slow disks the usual reason is the periodic session save: rTorrent rewrites the files of every torrent and answers nothing meanwhile. Put the session directory on an SSD and save it less often:
+
+```text
+schedule = session_save,3600,3600,((session.save))
+```
+
+rTorrent still saves a single torrent at once when it is added, started or stopped.
 
 ### External auth creates users without profiles
 

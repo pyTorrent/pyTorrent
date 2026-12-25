@@ -89,12 +89,9 @@ def init_db():
             run_database_migrations(conn, current_schema_is_fresh=False)
             create_schema(conn)
         seed_default_user(conn)
-    try:
-        from .services.auth import ensure_admin_user
+    from .services.auth import ensure_admin_user
 
-        ensure_admin_user()
-    except Exception:
-        pass
+    ensure_admin_user()
 
 
 def default_user_id() -> int:

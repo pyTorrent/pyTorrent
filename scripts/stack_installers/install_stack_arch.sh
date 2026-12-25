@@ -126,14 +126,21 @@ write_rtorrent_config() {
         echo "Keeping existing config: ${config}"
         return
     fi
+    # rTorrent 0.16.18 renamed these commands and later versions refuse to start with the old names.
+    local version range_command="network.listen.port.range" random_command="network.listen.port.random" http_command="network.http.max_total_connections"
+    version="$(rtorrent -h 2>&1 | head -n1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)"
+    if [[ -n "${version}" && "$(printf '%s\n' "${version}" 0.16.18 | sort -V | head -n1)" != "0.16.18" ]]; then
+        range_command="network.port_range"
+        random_command="network.port_random"
+        http_command="network.http.max_open"
+    fi
     cat > "${config}" <<EOF_CONFIG
 directory.default.set = ${RTORRENT_HOME}/downloads
 session.path.set = ${RTORRENT_HOME}/.session
-encoding.add = UTF-8
 
 $(if [[ "${RTORRENT_SCGI_BACKEND}" == "unix" ]]; then printf 'network.scgi.open_local = %s\n' "${RTORRENT_SCGI_SOCKET}"; else printf 'network.scgi.open_port = 127.0.0.1:%s\n' "${RTORRENT_SCGI_PORT}"; fi)
-network.port_range.set = ${RTORRENT_TORRENT_PORT}-${RTORRENT_TORRENT_PORT}
-network.port_random.set = no
+${range_command}.set = ${RTORRENT_TORRENT_PORT}-${RTORRENT_TORRENT_PORT}
+${random_command}.set = no
 network.bind_address.ipv4.set = 0.0.0.0
 
 system.file.allocate.set = 0
@@ -144,13 +151,15 @@ protocol.pex.set = no
 trackers.use_udp.set = no
 protocol.encryption.set = allow_incoming,enable_retry,prefer_plaintext
 
-schedule2 = session_save,300,300,((session.save))
-schedule2 = watch_directory,60,60,load.normal=${RTORRENT_HOME}/watch/*.torrent
+# Saving the session rewrites the files of all torrents and rTorrent answers nothing meanwhile.
+# Changes of a torrent are saved at once anyway, so a rare full save is enough.
+schedule = session_save,3600,3600,((session.save))
+schedule = watch_directory,60,60,load.normal=${RTORRENT_HOME}/watch/*.torrent
 
 ratio.max.set = -1
 network.xmlrpc.size_limit.set = 33554432
 
-network.http.max_open.set = 64
+${http_command}.set = 64
 network.max_open_sockets.set = 1024
 network.max_open_files.set = 8192
 network.http.dns_cache_timeout.set = 25

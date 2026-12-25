@@ -33,59 +33,22 @@ def passive_profile_diagnostics(profile: dict) -> dict:
 def scgi_diagnostics(profile: dict) -> dict:
     c = client_for(profile)
     started = time.perf_counter()
-    body = dumps((), methodname="system.client_version", allow_none=True).encode("utf-8")
-    headers = {
-        "CONTENT_LENGTH": str(len(body)),
-        "SCGI": "1",
-        "REQUEST_METHOD": "POST",
-        "REQUEST_URI": c.path,
-        "SCRIPT_NAME": c.path,
-        "SERVER_PROTOCOL": "HTTP/1.1",
-        "CONTENT_TYPE": "text/xml",
-    }
-    header_blob = b"".join(k.encode() + b"\0" + v.encode() + b"\0" for k, v in headers.items())
-    payload = str(len(header_blob)).encode("ascii") + b":" + header_blob + b"," + body
+    payload = c._payload(encode_request("system.client_version", ()))
     metrics = {
-        "url": profile.get("scgi_url"),
-        "host": c.host,
-        "port": c.port,
-        "path": c.path,
-        "timeout_seconds": c.timeout,
-        "request_bytes": len(payload),
+        "url": profile.get("scgi_url"), "host": c.host, "port": c.port, "path": c.path,
+        "timeout_seconds": c.timeout, "request_bytes": len(payload),
     }
-    connect_started = time.perf_counter()
-    with socket.create_connection((c.host, c.port), timeout=c.timeout) as sock:
-        sock.settimeout(c.timeout)
-        metrics["connect_ms"] = round((time.perf_counter() - connect_started) * 1000, 2)
-        send_started = time.perf_counter()
-        sock.sendall(payload)
-        metrics["send_ms"] = round((time.perf_counter() - send_started) * 1000, 2)
-        chunks: list[bytes] = []
-        first_byte_at = None
-        while True:
-            chunk = sock.recv(65536)
-            if chunk and first_byte_at is None:
-                first_byte_at = time.perf_counter()
-            if not chunk:
-                break
-            chunks.append(chunk)
-    response = b"".join(chunks)
-    metrics["response_bytes"] = len(response)
-    metrics["first_byte_ms"] = round(((first_byte_at or time.perf_counter()) - started) * 1000, 2)
-    metrics["total_ms"] = round((time.perf_counter() - started) * 1000, 2)
-    if not response:
-        raise ConnectionError("Empty response from rTorrent SCGI")
-    xml_response = response
-    if b"\r\n\r\n" in xml_response:
-        xml_response = xml_response.split(b"\r\n\r\n", 1)[1]
-    elif b"\n\n" in xml_response:
-        xml_response = xml_response.split(b"\n\n", 1)[1]
-    result, _ = loads(xml_response)
-    metrics["xml_bytes"] = len(xml_response)
-    metrics["client_version"] = str(result[0]) if result else ""
-    metrics["ok"] = True
+    with c._connect():
+        metrics["connect_ms"] = round((time.perf_counter() - started) * 1000, 2)
+    sent = time.perf_counter()
+    raw = c._transfer(payload, time.monotonic() + c.timeout * 2, c.timeout)
+    metrics["first_byte_ms"] = metrics["total_ms"] = round((time.perf_counter() - sent) * 1000, 2)
+    body = c._body(raw)
+    metrics.update({
+        "response_bytes": len(raw), "xml_bytes": len(body), "client_version": str(decode_response(body)),
+        "transport": endpoint_health(str(profile.get("scgi_url") or "")), "ok": True,
+    })
     return metrics
-
 
 
 def profile_diagnostics(profile: dict) -> dict:
